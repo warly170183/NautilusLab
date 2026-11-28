@@ -1,0 +1,33 @@
+{
+  "name": "nautilab-windows-portable",
+  "version": "1.0.0",
+  "description": "Empaquetado ejecutable portable autocontenido de NautiLab para Windows",
+  "main": "electron-main.cjs",
+  "scripts": {
+    "build:exe": "electron-builder --win portable --x64"
+  },
+  "build": {
+    "appId": "com.nautilab.backtesting.local",
+    "productName": "NautiLab",
+    "directories": {
+      "output": "../release-windows"
+    },
+    "files": [
+      "electron-main.cjs",
+      "../dist/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "NautiLab-Portable-${version}-win-x64.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  }
+}

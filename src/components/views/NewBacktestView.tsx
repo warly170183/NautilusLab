@@ -1,0 +1,724 @@
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Play, Square } from 'lucide-react';
+import { Plus } from 'lucide-react';
+import { STRATEGY_DEFINITIONS } from '../../engine/strategies';
+import type {
+  BacktestRequestConfig,
+  BacktestRun,
+  BuiltInStrategyCode,
+  CustomStrategyDefinition,
+  DatasetRecord,
+  StrategyCode,
+} from '../../types/nautilab';
+
+interface Props {
+  datasets: DatasetRecord[];
+  runs: BacktestRun[];
+  customStrategies: CustomStrategyDefinition[];
+  initialDatasetId?: string;
+  initialStrategyCode?: string;
+  initialMarket?: string;
+  isRunning: boolean;
+  progressPct: number;
+  progressStage: string;
+  errorMsg: string | null;
+  onStartBacktest: (config: BacktestRequestConfig) => void;
+  onCancelBacktest: () => void;
+  onOpenStrategiesBuilder: (subTab?: 'builder' | 'titan') => void;
+}
+
+const STRATEGY_CODES: BuiltInStrategyCode[] = ['TSSMC', 'EMA', 'ST', 'KC', 'BBR'];
+
+export function NewBacktestView({
+  datasets,
+  runs,
+  customStrategies,
+  initialDatasetId,
+  initialStrategyCode,
+  initialMarket,
+  isRunning,
+  progressPct,
+  progressStage,
+  errorMsg,
+  onStartBacktest,
+  onCancelBacktest,
+  onOpenStrategiesBuilder,
+}: Props) {
+  const [datasetId, setDatasetId] = useState<string>(
+    initialDatasetId || datasets[0]?.id || ''
+  );
+  const selectedDataset = useMemo(
+    () => datasets.find((d) => d.id === datasetId) ?? datasets[0],
+    [datasets, datasetId]
+  );
+
+  const [strategy, setStrategy] = useState<StrategyCode>(() => initialStrategyCode || 'TSSMC');
+  const [strategyVersion, setStrategyVersion] = useState<string>('v1');
+
+  const resolveStrategyDef = (code: StrategyCode) =>
+    customStrategies.find((s) => s.code === code || s.id === code) ??
+    STRATEGY_DEFINITIONS[code as BuiltInStrategyCode] ??
+    STRATEGY_DEFINITIONS.TSSMC;
+
+  const selectedCustomStrategy = useMemo(
+    () => customStrategies.find((s) => s.code === strategy || s.id === strategy),
+    [customStrategies, strategy]
+  );
+
+  const stratDef = resolveStrategyDef(strategy);
+
+  const [params, setParams] = useState<Record<string, number>>(() => {
+    const def = resolveStrategyDef(initialStrategyCode || 'TSSMC');
+    const init: Record<string, number> = {};
+    for (const p of def.params) init[p.key] = p.defaultValue;
+    return init;
+  });
+
+  const handleSelectStrategy = (code: StrategyCode) => {
+    setStrategy(code);
+    const def = resolveStrategyDef(code);
+    const next: Record<string, number> = {};
+    for (const p of def.params) next[p.key] = p.defaultValue;
+    setParams(next);
+  };
+
+  useEffect(() => {
+    if (initialDatasetId) {
+      setDatasetId(initialDatasetId);
+    } else if (initialMarket) {
+      const match = datasets.find((d) => d.market === initialMarket);
+      if (match) setDatasetId(match.id);
+    }
+  }, [initialDatasetId, initialMarket, datasets]);
+
+  useEffect(() => {
+    if (!initialStrategyCode) return;
+    const def =
+      customStrategies.find((s) => s.code === initialStrategyCode || s.id === initialStrategyCode) ??
+      STRATEGY_DEFINITIONS[initialStrategyCode as BuiltInStrategyCode];
+    if (!def) return;
+    setStrategy(def.code);
+    const next: Record<string, number> = {};
+    for (const p of def.params) next[p.key] = p.defaultValue;
+    setParams(next);
+  }, [initialStrategyCode, customStrategies]);
+
+  const [startDate, setStartDate] = useState<string>('2025-02-01');
+  const [endDate, setEndDate] = useState<string>('2026-11-26');
+  const [runMode, setRunMode] = useState<'simple' | 'walk_forward'>('walk_forward');
+  const [seed, setSeed] = useState<number>(42);
+
+  // Spec rule (p. 8): Final 6-month holdout runs only ONCE per strategy version
+  const finalHoldoutLockedForVersion = useMemo(() => {
+    if (!selectedDataset || runMode !== 'walk_forward') return false;
+    return runs.some(
+      (r) =>
+        r.config.strategy === strategy &&
+        r.config.market === selectedDataset.market &&
+        (r.config.strategyVersion || 'v1') === strategyVersion &&
+        r.config.runMode === 'walk_forward' &&
+        r.metrics.finalTestExpectancyR !== null
+    );
+  }, [runs, strategy, selectedDataset, strategyVersion, runMode]);
+
+  const bumpNextVersion = () => {
+    const match = strategyVersion.match(/^v(\d+)$/i);
+    const nextNum = match ? Number(match[1]) + 1 : 2;
+    setStrategyVersion(`v${nextNum}`);
+  };
+
+  useEffect(() => {
+    if (selectedDataset) {
+      setStartDate(new Date(selectedDataset.startTime * 1000).toISOString().slice(0, 10));
+      setEndDate(new Date(selectedDataset.endTime * 1000).toISOString().slice(0, 10));
+    }
+  }, [selectedDataset?.id]);
+
+  // Cost & risk rules (from spec pages 4-5)
+  const [initialCapital, setInitialCapital] = useState<number>(10000);
+  const [riskPct, setRiskPct] = useState<number>(1.0);
+  const [makerFeePct, setMakerFeePct] = useState<number>(0.02);
+  const [takerFeePct, setTakerFeePct] = useState<number>(0.05);
+  const [slippageBps, setSlippageBps] = useState<number>(2);
+  const [useCostFilter, setUseCostFilter] = useState<boolean>(true);
+  const [useHmmFilter, setUseHmmFilter] = useState<boolean>(true);
+  const [allowFvgLimitVariant, setAllowFvgLimitVariant] = useState<boolean>(false);
+  const [maxDailyLossPct, setMaxDailyLossPct] = useState<number>(0);
+  const [maxConsecutiveLosses, setMaxConsecutiveLosses] = useState<number>(0);
+
+  // Verdict thresholds (editable only before executing)
+  const [minOutOfSampleTrades, setMinOutOfSampleTrades] = useState<number>(100);
+  const [minProfitFactor, setMinProfitFactor] = useState<number>(1.2);
+  const [maxDrawdownPct, setMaxDrawdownPct] = useState<number>(20);
+  const [minPositiveWfRatio, setMinPositiveWfRatio] = useState<number>(0.6);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDataset) return;
+    onStartBacktest({
+      datasetId: selectedDataset.id,
+      market: selectedDataset.market,
+      strategy,
+      strategyVersion: strategyVersion.trim() || 'v1',
+      customStrategy: selectedCustomStrategy,
+      titanProposalId: selectedCustomStrategy?.titanProposalId,
+      params,
+      startDate,
+      endDate,
+      runMode,
+      seed,
+      costs: {
+        initialCapital,
+        riskPct,
+        maxLeverage: 5,
+        makerFeePct,
+        takerFeePct,
+        slippageBps,
+        useCostFilter,
+        costFilterMaxR: 0.2,
+        useHmmFilter,
+        maxDailyLossPct,
+        maxConsecutiveLosses,
+        allowFvgLimitVariant,
+      },
+      thresholds: {
+        minOutOfSampleTrades,
+        minExpectancyR: 0,
+        minCi95LowerR: 0,
+        minProfitFactor,
+        maxDrawdownPct,
+        minPositiveWfRatio,
+        minRandomPercentile: 95,
+      },
+    });
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-8">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            Configurar nuevo backtest
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            Ejecución local aislada en Web Worker · Tope de apalancamiento 5x · Sin claves de API ni envío de órdenes.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={onCancelBacktest}
+              className="inline-flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-red-700 whitespace-nowrap shrink-0"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+              Cancelar ejecución
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!selectedDataset || selectedDataset.quality.fundingBlocked || finalHoldoutLockedForVersion}
+              className="inline-flex items-center gap-2 rounded-lg bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              Lanzar backtest
+            </button>
+          )}
+        </div>
+      </div>
+
+      {finalHoldoutLockedForVersion && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+          <span>
+            La prueba final de 6 meses ya fue ejecutada para <strong>{strategy} {strategyVersion}</strong> en {selectedDataset?.market}. Para evitar reajustar sobre ese tramo, crea una nueva versión.
+          </span>
+          <button
+            type="button"
+            onClick={bumpNextVersion}
+            className="rounded-md bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 whitespace-nowrap"
+          >
+            Pasar a siguiente versión
+          </button>
+        </div>
+      )}
+
+      {/* Progress / Error Banner */}
+      {isRunning && (
+        <div className="rounded-xl border border-teal-200 bg-white p-4 dark:border-teal-900 dark:bg-slate-900">
+          <div className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-200">
+            <span>{progressStage || 'Procesando simulación en hilo aislado...'}</span>
+            <span className="font-mono">{progressPct}%</span>
+          </div>
+          <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+            <div
+              className="h-full bg-teal-600 transition-all duration-150"
+              style={{ width: `${Math.max(4, progressPct)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {selectedDataset?.quality.fundingBlocked && (
+        <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>
+            Este conjunto está bloqueado para backtest: {selectedDataset.quality.blockReason} Adjunta un archivo de funding en la pestaña Datos.
+          </span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+        {/* Left Column: Strategy + Market + Parameters */}
+        <div className="space-y-6 lg:col-span-7">
+          <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                1. Estrategia a evaluar
+              </h2>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onOpenStrategiesBuilder('titan')}
+                  className="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Bandeja Titan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenStrategiesBuilder('builder')}
+                  className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50/70 px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-100 dark:border-teal-800 dark:bg-teal-950/40 dark:text-teal-300 whitespace-nowrap"
+                >
+                  <Plus className="h-3 w-3" />
+                  Añadir estrategia
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {STRATEGY_CODES.map((code) => {
+                const def = STRATEGY_DEFINITIONS[code];
+                const active = strategy === code && !selectedCustomStrategy;
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => handleSelectStrategy(code)}
+                    className={`rounded-lg border p-3 text-left transition ${
+                      active
+                        ? 'border-teal-700 bg-teal-50/60 dark:border-teal-500 dark:bg-teal-950/30'
+                        : 'border-slate-200 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {def.code} · {def.name}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      {def.category} · {def.timeframes.join(' / ')}
+                    </div>
+                  </button>
+                );
+              })}
+
+              {customStrategies.map((cs) => {
+                const active = strategy === cs.code || strategy === cs.id;
+                return (
+                  <button
+                    key={cs.id}
+                    type="button"
+                    onClick={() => handleSelectStrategy(cs.code)}
+                    className={`rounded-lg border p-3 text-left transition ${
+                      active
+                        ? 'border-teal-700 bg-teal-50/60 dark:border-teal-500 dark:bg-teal-950/30'
+                        : 'border-slate-200 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {cs.code} · {cs.name}
+                      </span>
+                      <span className="text-[10px] font-mono uppercase text-teal-700 dark:text-teal-400">
+                        {cs.origin === 'titan' ? 'Titan' : 'Propia'}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      {cs.category} · {cs.timeframes.join(' / ')}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-4 border-t border-slate-100 pt-4 dark:border-slate-800">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Reglas de señal y salida ({stratDef.code})
+              </div>
+              <ul className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-400 list-disc pl-4">
+                {stratDef.rulesSummary.map((r, idx) => (
+                  <li key={idx}>{r}</li>
+                ))}
+              </ul>
+            </div>
+
+            {/* Strategy Parameters */}
+            <div className="mt-5 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-3 dark:border-slate-800">
+              {stratDef.params.map((p) => (
+                <div key={p.key}>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {p.label}
+                  </label>
+                  <input
+                    type="number"
+                    min={p.min}
+                    max={p.max}
+                    step={p.step}
+                    value={params[p.key] ?? p.defaultValue}
+                    onChange={(e) =>
+                      setParams((prev) => ({ ...prev, [p.key]: Number(e.target.value) }))
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <span className="mt-0.5 block text-[11px] text-slate-400 font-mono">
+                    Rango: {p.min} – {p.max} {p.unit ?? ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {strategy === 'TSSMC' && (
+              <label className="mt-4 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={allowFvgLimitVariant}
+                  onChange={(e) => setAllowFvgLimitVariant(e.target.checked)}
+                  className="rounded border-slate-300 accent-teal-700"
+                />
+                <span>Variante TSSMC: entrada límite al 50% del hueco de valor (FVG, válida 8 velas)</span>
+              </label>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              2. Mercado, periodo y validación
+            </h2>
+            <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Conjunto histórico local
+                </label>
+                <select
+                  value={selectedDataset?.id ?? ''}
+                  onChange={(e) => setDatasetId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  {datasets.map((ds) => (
+                    <option key={ds.id} value={ds.id}>
+                      {ds.label} · {ds.candles.length.toLocaleString('es-ES')} velas ({ds.timeframe})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Fecha inicio (UTC)
+                </label>
+                <input
+                  type="date"
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Fecha fin (UTC)
+                </label>
+                <input
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Protocolo de evaluación
+                </label>
+                <select
+                  value={runMode}
+                  onChange={(e) => setRunMode(e.target.value as 'simple' | 'walk_forward')}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="walk_forward">Walk-Forward (12m/3m) + Prueba final 6m</option>
+                  <option value="simple">Ejecución directa sobre todo el rango</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Versión de estrategia
+                </label>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={strategyVersion}
+                    onChange={(e) => setStrategyVersion(e.target.value)}
+                    placeholder="v1"
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={bumpNextVersion}
+                    title="Incrementar versión para habilitar nueva prueba final 6m"
+                    className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-mono font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    +1
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Semilla reproducible
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={999999}
+                  value={seed}
+                  onChange={(e) => setSeed(Number(e.target.value) || 42)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+          </section>
+        </div>
+
+        {/* Right Column: Costs, Risk, HMM Filter & Pre-run Verdict Thresholds */}
+        <div className="space-y-6 lg:col-span-5">
+          <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              3. Costes, riesgo y filtro HMM
+            </h2>
+
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Capital inicial (USDT)
+                </label>
+                <input
+                  type="number"
+                  min={500}
+                  step={500}
+                  value={initialCapital}
+                  onChange={(e) => setInitialCapital(Number(e.target.value) || 10000)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Riesgo por operación (%)
+                </label>
+                <input
+                  type="number"
+                  min={0.25}
+                  max={3}
+                  step={0.25}
+                  value={riskPct}
+                  onChange={(e) => setRiskPct(Number(e.target.value) || 1)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Comisión Maker (%)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={0.2}
+                  step={0.01}
+                  value={makerFeePct}
+                  onChange={(e) => setMakerFeePct(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Comisión Taker (%)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={0.2}
+                  step={0.01}
+                  value={takerFeePct}
+                  onChange={(e) => setTakerFeePct(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Deslizamiento base (pb/lado)
+                </label>
+                <select
+                  value={slippageBps}
+                  onChange={(e) => setSlippageBps(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value={1}>1 pb</option>
+                  <option value={2}>2 pb</option>
+                  <option value={5}>5 pb</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Tope apalancamiento
+                </label>
+                <input
+                  type="text"
+                  readOnly
+                  value="5x (fijo)"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-mono text-slate-500 dark:border-slate-800 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Pérdida diaria máx % (0=off)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  step={0.5}
+                  value={maxDailyLossPct}
+                  onChange={(e) => setMaxDailyLossPct(Number(e.target.value) || 0)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Racha máx pérdidas (0=off)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  step={1}
+                  value={maxConsecutiveLosses}
+                  onChange={(e) => setMaxConsecutiveLosses(Number(e.target.value) || 0)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+            </div>
+
+            <div className="mt-4 space-y-2.5 border-t border-slate-100 pt-4 dark:border-slate-800">
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={useCostFilter}
+                  onChange={(e) => setUseCostFilter(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 accent-teal-700"
+                />
+                <span>
+                  <strong>Filtro de coste (0,20R):</strong> rechazar entradas donde las comisiones de ida y vuelta superen 0,20R.
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={useHmmFilter}
+                  onChange={(e) => setUseHmmFilter(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 accent-teal-700"
+                />
+                <span>
+                  <strong>Filtro de régimen HMM (5 estados):</strong> inferencia causal hacia delante en 1h (180d móvil / reentreno 30d). Compara automáticamente con y sin filtro.
+                </span>
+              </label>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              4. Umbrales de veredicto (bloqueados al ejecutar)
+            </h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Editables antes de lanzar la prueba; no modificables sobre resultados generados.
+            </p>
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400">
+                  Mín. operaciones
+                </label>
+                <input
+                  type="number"
+                  min={20}
+                  max={500}
+                  value={minOutOfSampleTrades}
+                  onChange={(e) => setMinOutOfSampleTrades(Number(e.target.value) || 100)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400">
+                  Profit factor neto mín.
+                </label>
+                <input
+                  type="number"
+                  min={1.0}
+                  max={3.0}
+                  step={0.05}
+                  value={minProfitFactor}
+                  onChange={(e) => setMinProfitFactor(Number(e.target.value) || 1.2)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400">
+                  Drawdown máx. (%)
+                </label>
+                <input
+                  type="number"
+                  min={5}
+                  max={50}
+                  step={1}
+                  value={maxDrawdownPct}
+                  onChange={(e) => setMaxDrawdownPct(Number(e.target.value) || 20)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400">
+                  Ventanas WF positivas
+                </label>
+                <input
+                  type="number"
+                  min={0.3}
+                  max={1}
+                  step={0.05}
+                  value={minPositiveWfRatio}
+                  onChange={(e) => setMinPositiveWfRatio(Number(e.target.value) || 0.6)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </form>
+  );
+}

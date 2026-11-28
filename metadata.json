@@ -1,0 +1,6 @@
+{
+  "name": "NautiLab",
+  "description": "Plataforma local y portable de backtesting cuantitativo para perpetuos OKX con simulador de indicadores técnicos en tiempo real, filtro HMM de 5 estados y ejecución offline en Windows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
