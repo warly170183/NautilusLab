@@ -61,13 +61,13 @@ const CHAPTERS: ChapterSpec[] = [
     shortTitle: 'Datos e ingesta',
     targetTab: 'datos',
     targetLabel: 'Ir a Datos',
-    goal: 'Disponer de velas cerradas en UTC y liquidaciones completas de funding cada 8 horas antes de simular cualquier estrategia.',
+    goal: 'Disponer de velas cerradas en UTC y liquidaciones reales de funding según la cadencia real del activo antes de simular cualquier estrategia.',
     steps: [
       'Usa el descargador de 5 años para bajar cualquier par perpetuo USDT-SWAP de OKX (p.ej. BTC, ETH, SOL, ADA o DOGE) sin API keys.',
-      'Conserva activado el relleno base (0,01% / 8h) únicamente para los tramos previos a 2022-01 donde OKX no ofrece ZIP mensual oficial.',
-      'Comprueba en el catálogo que la columna de estado muestre registro completo y que no existan huecos ni velas incoherentes.',
+      'El relleno estimado al 0,01% viene desactivado por defecto para no inventar tasas reales; si lo activas puntualmente, cada registro queda marcado como estimado y el veredicto máximo pasa a «Insuficiente».',
+      'Comprueba en el catálogo que el estado muestre funding real completo en el periodo que vas a evaluar y que no existan huecos ni datos sintéticos.',
     ],
-    avoid: 'Nunca lances un backtest si falta el historial de funding: NautiLab bloquea la ejecución para no falsear el rendimiento neto.',
+    avoid: 'Nunca lances un backtest si falta el historial de funding en el rango elegido o sobre conjuntos marcados como SINTÉTICO O CONTAMINADO.',
     x: 75,
   },
   {
@@ -96,27 +96,27 @@ const CHAPTERS: ChapterSpec[] = [
     targetLabel: 'Ir a Nuevo backtest',
     goal: 'Simular la estrategia respetando latencia de apertura t+1, comisiones reales, deslizamiento, tope 5x y protección de muestra final.',
     steps: [
-      'Selecciona el activo, elige el protocolo Walk-Forward (12m/3m) + Prueba final 6m y fija una semilla reproducible.',
-      'Mantén activos el filtro de coste (<= 0,20R) y el filtro HMM de 5 estados para comparar automáticamente con y sin régimen.',
-      'Recuerda que la prueba final de 6 meses queda bloqueada tras ejecutarse una vez por versión (v1, v2...) para no contaminar el test.',
+      'Selecciona el activo, elige el protocolo Walk-Forward (12m/3m) + Prueba final 6m y fija una semilla reproducible. Los indicadores y el HMM arrancan antes de cada ventana con historia previa causal.',
+      'Mantén activos el filtro de coste (<= 0,20R) y el filtro HMM de 5 estados, que se aplica por igual en entrenamiento, prueba OOS y prueba final.',
+      'Si el tramo final de 6 meses ya fue evaluado anteriormente para esa estrategia y mercado (incluso cambiando de versión), el informe queda marcado como «Prueba final contaminada» y no puede ser «Candidata a demo».',
     ],
-    avoid: 'No cambies parámetros para volver a probar la misma versión v1 sobre el tramo final de 6 meses; crea v2 solo si cambias la hipótesis.',
+    avoid: 'No ejecutes en modo simple esperando validación: el modo simple solo calcula dentro de muestra y siempre devuelve veredicto «Insuficiente».',
     x: 355,
   },
   {
     id: 'step4',
     order: '04',
-    title: 'Leer el Informe, los 9 criterios y exportar CSV',
+    title: 'Leer el Informe, los 9 criterios OOS y exportar CSV',
     shortTitle: 'Informe y veredicto',
     targetTab: 'informe',
     targetLabel: 'Ir a Informe',
-    goal: 'Verificar si la estrategia supera los 9 umbrales objetivos antes de considerarla apta para cuenta demo o devolver el aprobado a Titán.',
+    goal: 'Verificar si las ventanas fuera de muestra superan los 9 umbrales objetivos antes de considerarla apta para cuenta demo o enviarla a Titán.',
     steps: [
-      'Revisa primero el Veredicto y la Esperanza neta (R) junto al límite inferior del IC 95% y la comparativa con Buy & Hold.',
-      'Inspecciona la rejilla 3×3 de estabilidad paramétrica y el percentil frente a 200 ejecuciones aleatorias (>= 95%).',
-      'Usa Exportar CSV para guardar métricas, equity y operaciones en disco o audita vela a vela en el gráfico interactivo.',
+      'Revisa primero el Veredicto y la Esperanza neta (R) fuera de muestra (OOS); la cifra dentro de muestra aparece aparte solo como referencia informativa.',
+      'Inspecciona la rejilla 3×3 pre-holdout (todas las vecinas deben ser > 0R con > 0 operaciones) y el percentil en R frente a 200 ejecuciones aleatorias OOS (>= P95).',
+      'Usa Exportar CSV para guardar métricas OOS, equity y operaciones en disco o audita vela a vela en el gráfico interactivo.',
     ],
-    avoid: 'Un beneficio neto positivo en USDT no basta si el IC 95% inferior es negativo o el Profit Factor neto queda por debajo de 1,20.',
+    avoid: 'Un resultado positivo dentro de muestra no sirve si falla en las ventanas WF fuera de muestra o si la prueba final de 6 meses queda contaminada.',
     x: 495,
   },
   {
@@ -199,24 +199,26 @@ export function ManualView({ dark, onNavigate }: Props) {
       plateauPreset === 'robust'
         ? [0.16, 0.21, 0.18, 0.2, expectancyR, 0.22, 0.14, 0.19, 0.17]
         : [-0.08, -0.04, -0.11, 0.02, expectancyR, -0.03, -0.14, -0.02, -0.09];
-    const positiveCells = gridValues.filter((v) => v > 0).length;
+    const neighborValues = gridValues.filter((_, idx) => idx !== 4);
+    const positiveCells = neighborValues.filter((v) => v > 0).length;
+    const allNeighborsPositive = positiveCells === neighborValues.length;
     const criteriaList = [
       { label: 'Mín. operaciones OOS (>= 100)', value: `${oosTrades}`, passed: oosTrades >= 100 },
-      { label: 'Esperanza neta (> 0R)', value: `${expectancyR.toFixed(2)}R`, passed: expectancyR > 0 },
+      { label: 'Esperanza neta OOS (> 0R)', value: `${expectancyR.toFixed(2)}R`, passed: expectancyR > 0 },
       { label: 'IC 95% inferior (> 0R)', value: `${ci95LowerR.toFixed(2)}R`, passed: ci95LowerR > 0 },
       { label: 'Profit Factor neto (>= 1,20)', value: profitFactor.toFixed(2), passed: profitFactor >= 1.2 },
       { label: 'Drawdown MTM (<= 20%)', value: `${maxDdPct.toFixed(1)}%`, passed: maxDdPct <= 20 },
       { label: 'Ventanas WF positivas (>= 60%)', value: `${wfPositivePct}%`, passed: wfPositivePct >= 60 },
-      { label: 'Meseta 3×3 (>= 6/9 positivas)', value: `${positiveCells}/9`, passed: positiveCells >= 6 },
-      { label: 'Percentil aleatorio (>= 95%)', value: `${randomPct}%`, passed: randomPct >= 95 },
-      { label: 'Integridad datos + funding 8h', value: 'Verificado', passed: true },
+      { label: 'Estabilidad 3×3 (todas > 0R y >0 ops)', value: `${positiveCells}/8 vec.`, passed: allNeighborsPositive },
+      { label: 'Percentil aleatorio OOS (>= P95)', value: `P${randomPct}`, passed: randomPct >= 95 },
+      { label: 'Integridad datos + funding real OOS', value: 'Verificado', passed: true },
     ];
     const passedCount = criteriaList.filter((c) => c.passed).length;
     const verdict =
       passedCount === 9
         ? 'Candidata a demo'
-        : passedCount >= 6 && expectancyR > 0
-        ? 'Requiere revisión'
+        : oosTrades < 100
+        ? 'Insuficiente'
         : 'Descartada';
 
     const barData = criteriaList.slice(0, 8).map((c, idx) => ({
@@ -560,7 +562,7 @@ export function ManualView({ dark, onNavigate }: Props) {
 
             <div>
               <span className="block font-medium text-slate-700 dark:text-slate-300">
-                Cobertura de funding histórico (cada 8h)
+                Cobertura de funding histórico (cadencia real)
               </span>
               <div className="mt-1.5 grid grid-cols-3 gap-1.5">
                 {(
@@ -681,9 +683,9 @@ export function ManualView({ dark, onNavigate }: Props) {
                   fill={fundingState === 'complete' ? '#0f766e' : '#dc2626'}
                 >
                   {fundingState === 'complete'
-                    ? 'Funding 8h completo'
+                    ? 'Funding real completo'
                     : fundingState === 'partial'
-                    ? 'Bloqueo: huecos > 3'
+                    ? 'Bloqueo: huecos reales'
                     : 'Bloqueo: sin funding'}
                 </text>
                 <text
@@ -1023,8 +1025,8 @@ export function ManualView({ dark, onNavigate }: Props) {
 
             <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
               {plateauPreset === 'robust'
-                ? 'Meseta saludable: al variar ligeramente los parámetros vecinos, la estrategia sigue ganando (≥ 6/9 celdas positivas).'
-                : 'Pico frágil: solo gana la combinación exacta del centro; si cambia mínimamente la volatilidad del mercado en vivo, pierde.'}
+                ? 'Meseta saludable: todas las celdas vecinas superan 0R con operaciones reales (> 0 ops), evaluadas antes de los 6m finales.'
+                : 'Pico aislado sobreajustado: si falla aunque sea una celda vecina o queda en 0 operaciones, el criterio de estabilidad falla.'}
             </p>
           </div>
 

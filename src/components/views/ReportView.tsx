@@ -9,6 +9,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { STRATEGY_DEFINITIONS } from '../../engine/strategies';
+import { isLegacyEngineRun } from '../../engine/backtestEngine';
+import { isSyntheticOrContaminatedRun } from '../../data/dataIntegrity';
 import type { BacktestRun, BuiltInStrategyCode, DatasetRecord, TradeRecord } from '../../types/nautilab';
 import { EquityDrawdownChart } from '../charts/EquityDrawdownChart';
 import { RealtimeIndicatorSimulator } from '../charts/RealtimeIndicatorSimulator';
@@ -80,6 +82,8 @@ export function ReportView({
   }
 
   const m = run.metrics;
+  const isSyntheticRun = isSyntheticOrContaminatedRun(run, datasets);
+  const isLegacyRun = isLegacyEngineRun(run);
   const stratName =
     run.config.customStrategy?.name ??
     STRATEGY_DEFINITIONS[run.config.strategy as BuiltInStrategyCode]?.name ??
@@ -99,13 +103,17 @@ export function ReportView({
     lines.push('SECCION,CLAVE,VALOR,DETALLE');
     const summaryRows: Array<[string, unknown, string]> = [
       ['intento', run.attemptNumber, 'Número de intento'],
+      ['motor_version', run.engineVersion || 'antiguo', isLegacyRun ? 'Motor antiguo: veredicto no válido' : 'Motor v3.0.0'],
+      ['origen_datos', run.dataSource || dataset?.quality.source || 'Desconocido', 'Fuente histórica'],
+      ['funding_estimado_oos', run.estimatedFundingInOos ?? 0, 'Puntos de funding estimado en OOS'],
+      ['prueba_final_contaminada', run.finalTestContaminated ? 'Sí' : 'No', 'Contaminación del holdout final 6m'],
       ['estrategia', `${run.config.strategy} (${stratName})`, run.config.strategyVersion || 'v1'],
       ['mercado', run.config.market, `${run.config.startDate} -> ${run.config.endDate}`],
       ['protocolo', run.config.runMode, `Semilla ${run.config.seed}`],
       ['hash_datos_sha256', run.dataHash, 'Integridad del histórico'],
-      ['veredicto', run.verdict, run.verdictReason],
-      ['neto_usdt', m.netUsdt.toFixed(4), 'Resultado neto en USDT'],
-      ['bruto_usdt', m.grossUsdt.toFixed(4), 'Resultado bruto en USDT'],
+      ['veredicto', isSyntheticRun ? 'No válido: datos sintéticos' : isLegacyRun ? 'Motor antiguo: veredicto no válido' : run.verdict, run.verdictReason],
+      ['neto_usdt', m.netUsdt.toFixed(4), 'Resultado neto OOS en USDT'],
+      ['bruto_usdt', m.grossUsdt.toFixed(4), 'Resultado bruto OOS en USDT'],
       ['comisiones_usdt', (-m.feesUsdt).toFixed(4), 'Comisiones totales en USDT'],
       ['funding_usdt', m.fundingUsdt.toFixed(4), 'Funding acumulado en USDT'],
       ['coste_medio_R', m.avgCostR.toFixed(4), 'Coste medio por operación en R'],
@@ -120,13 +128,19 @@ export function ReportView({
       ['sortino', m.sortino.toFixed(4), 'Ratio Sortino anualizado'],
       ['tiempo_en_mercado_pct', m.timeInMarketPct.toFixed(2), `Velas ambiguas ${m.ambiguousBarsCount}`],
       ['comprar_y_mantener_pct', m.buyHoldReturnPct.toFixed(2), `DD máx ${m.buyHoldMaxDrawdownPct.toFixed(2)}%`],
-      ['percentil_aleatorio', m.randomPercentile.toFixed(2), `Mediana 200x ${m.randomMedianNetUsdt.toFixed(2)} USDT`],
-      ['estabilidad_vecinos_3x3', m.neighborStabilityPositive ? 'Positiva' : 'No', 'Meseta de parámetros'],
+      ['percentil_aleatorio', m.randomPercentile.toFixed(2), `Mediana 200x ${(m.randomMedianExpectancyR ?? 0).toFixed(3)}R / ${m.randomMedianNetUsdt.toFixed(2)} USDT`],
+      ['estabilidad_vecinos_3x3', m.neighborStabilityPositive ? 'Positiva' : 'No', 'Meseta de parámetros pre-holdout'],
       [
         'prueba_final_6m_R',
         m.finalTestExpectancyR !== null ? m.finalTestExpectancyR.toFixed(4) : 'N/A',
         `${m.finalTestTrades} operaciones`,
       ],
+      ...(run.inSampleMetrics
+        ? ([
+            ['dentro_de_muestra_neto_usdt', run.inSampleMetrics.netUsdt.toFixed(4), 'Referencia informativa dentro de muestra'],
+            ['dentro_de_muestra_esperanza_R', run.inSampleMetrics.expectancyR.toFixed(4), `${run.inSampleMetrics.totalTrades} ops dentro de muestra`],
+          ] as Array<[string, unknown, string]>)
+        : []),
     ];
 
     for (const [k, v, d] of summaryRows) {
@@ -269,11 +283,13 @@ export function ReportView({
   };
 
   const verdictColor =
-    run.verdict === 'Candidata a demo'
-      ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200'
-      : run.verdict === 'Insuficiente'
-        ? 'border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200'
-        : 'border-red-200 bg-red-50/70 text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200';
+    isSyntheticRun || isLegacyRun
+      ? 'border-red-300 bg-red-50/80 text-red-950 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
+      : run.verdict === 'Candidata a demo'
+        ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200'
+        : run.verdict === 'Insuficiente'
+          ? 'border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200'
+          : 'border-red-200 bg-red-50/70 text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200';
 
   const filteredTrades = run.trades.filter((t) =>
     tradeFilter === 'all' ? true : t.side === tradeFilter
@@ -290,13 +306,23 @@ export function ReportView({
             onChange={(e) => onSelectRun(e.target.value)}
             className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           >
-            {runs.map((r) => (
-              <option key={r.id} value={r.id}>
-                Intento #{r.attemptNumber} · {r.config.strategy} · {r.config.market} ·{' '}
-                {r.verdict} ({r.metrics.netUsdt >= 0 ? '+' : ''}
-                {r.metrics.netUsdt.toFixed(0)} USDT)
-              </option>
-            ))}
+            {runs.map((r) => {
+              const rSynth = isSyntheticOrContaminatedRun(r, datasets);
+              const rLeg = isLegacyEngineRun(r);
+              return (
+                <option key={r.id} value={r.id}>
+                  {rSynth ? '[SINTÉTICO] ' : rLeg ? '[MOTOR ANTIGUO] ' : ''}Intento #{r.attemptNumber} ·{' '}
+                  {r.config.strategy} · {r.config.market} ·{' '}
+                  {rSynth
+                    ? 'No válido: datos sintéticos'
+                    : rLeg
+                      ? 'Motor antiguo: veredicto no válido'
+                      : r.verdict}{' '}
+                  ({r.metrics.netUsdt >= 0 ? '+' : ''}
+                  {r.metrics.netUsdt.toFixed(0)} USDT)
+                </option>
+              );
+            })}
           </select>
           <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
             {run.config.startDate} → {run.config.endDate} · Hash {run.dataHash.slice(0, 8)} ·{' '}
@@ -336,18 +362,52 @@ export function ReportView({
       <div className={`rounded-xl border p-5 ${verdictColor}`}>
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-start gap-3">
-            {run.verdict === 'Candidata a demo' && <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />}
-            {run.verdict === 'Insuficiente' && <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />}
-            {run.verdict === 'Descartada' && <XCircle className="mt-0.5 h-5 w-5 shrink-0" />}
+            {isSyntheticRun || isLegacyRun ? (
+              <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600 dark:text-red-400" />
+            ) : (
+              <>
+                {run.verdict === 'Candidata a demo' && <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />}
+                {run.verdict === 'Insuficiente' && <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />}
+                {run.verdict === 'Descartada' && <XCircle className="mt-0.5 h-5 w-5 shrink-0" />}
+              </>
+            )}
             <div>
               <div className="flex flex-wrap items-baseline gap-2.5">
-                <h1 className="text-lg font-semibold">Veredicto: {run.verdict}</h1>
+                {isSyntheticRun && (
+                  <span className="rounded border border-red-400 bg-red-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-red-800 dark:border-red-700 dark:bg-red-950 dark:text-red-300">
+                    SINTÉTICO O CONTAMINADO
+                  </span>
+                )}
+                {!isSyntheticRun && isLegacyRun && (
+                  <span className="rounded border border-red-400 bg-red-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-red-800 dark:border-red-700 dark:bg-red-950 dark:text-red-300">
+                    MOTOR ANTIGUO
+                  </span>
+                )}
+                {run.finalTestContaminated && (
+                  <span className="rounded border border-red-400 bg-red-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-red-800 dark:border-red-700 dark:bg-red-950 dark:text-red-300">
+                    PRUEBA FINAL CONTAMINADA
+                  </span>
+                )}
+                <h1 className="text-lg font-semibold">
+                  Veredicto:{' '}
+                  {isSyntheticRun
+                    ? 'No válido: datos sintéticos'
+                    : isLegacyRun
+                      ? 'Motor antiguo: veredicto no válido'
+                      : run.verdict}
+                </h1>
                 <span className="text-xs font-mono opacity-80">
                   Intento #{run.attemptNumber} · {run.config.strategy} {run.config.strategyVersion || 'v1'} ({stratName}) ·{' '}
                   {run.config.market}
                 </span>
               </div>
-              <p className="mt-1 text-xs opacity-90">{run.verdictReason}</p>
+              <p className="mt-1 text-xs opacity-90">
+                {isSyntheticRun
+                  ? 'Ejecución realizada sobre datos sintéticos o contaminados (sin validez estadística; ningún veredicto aplicable).'
+                  : isLegacyRun
+                    ? `Ejecución generada con una versión anterior del motor (${run.engineVersion || 'sin versión'}). Reejecuta el backtest para obtener una evaluación estricta fuera de muestra.`
+                    : run.verdictReason}
+              </p>
             </div>
           </div>
 
@@ -356,11 +416,18 @@ export function ReportView({
               Un resultado positivo en backtest no demuestra rentabilidad futura.
             </div>
             <div className="mt-0.5 text-[11px] opacity-80">
-              Funding aproximado al último cierre · Tope 5x apalancamiento · Semilla {run.config.seed}
+              Funding real por liquidación · Tope 5x apalancamiento · Motor v{run.engineVersion || 'antiguo'} · Semilla {run.config.seed}
             </div>
           </div>
         </div>
       </div>
+
+      {run.windowShiftWarning && (
+        <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-300">
+          <Info className="h-4 w-4 shrink-0" />
+          <span>{run.windowShiftWarning}</span>
+        </div>
+      )}
 
       {/* Key Metrics Grid (Single elevation hairline cells, tabular figures) */}
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-slate-200 bg-slate-200 sm:grid-cols-4 lg:grid-cols-6 dark:border-slate-800 dark:bg-slate-800">
@@ -405,6 +472,20 @@ export function ReportView({
           </div>
         ))}
       </div>
+
+      {run.config.runMode === 'walk_forward' && run.inSampleMetrics && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300">
+          <span className="font-medium text-slate-700 dark:text-slate-200">
+            Dentro de muestra (informativo, no decide el veredicto):
+          </span>
+          <span className="font-mono">
+            {run.inSampleMetrics.totalTrades} ops · Neto {run.inSampleMetrics.netUsdt >= 0 ? '+' : ''}
+            {run.inSampleMetrics.netUsdt.toFixed(2)} USDT · Esperanza{' '}
+            {run.inSampleMetrics.expectancyR.toFixed(3)}R · PF {run.inSampleMetrics.profitFactor.toFixed(2)} · DD{' '}
+            {run.inSampleMetrics.maxDrawdownPct.toFixed(1)}%
+          </span>
+        </div>
+      )}
 
       {/* Sub-navigation Tabs */}
       <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 w-fit dark:bg-slate-900">
@@ -632,9 +713,15 @@ export function ReportView({
                         <td className="py-2 pr-3 text-right">{w.testExpectancyR.toFixed(3)}R</td>
                         <td className="py-2 pr-3 text-right">{w.testNetUsdt.toFixed(2)}</td>
                         <td className="py-2 text-right font-sans">
-                          <span className={w.positive ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
-                            {w.positive ? 'Positiva' : 'Negativa'}
-                          </span>
+                          {w.noSelection ? (
+                            <span className="text-amber-600 dark:text-amber-400">
+                              Sin selección (&lt;50 ops)
+                            </span>
+                          ) : (
+                            <span className={w.positive ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                              {w.positive ? 'Positiva' : 'Negativa'}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -648,16 +735,23 @@ export function ReportView({
             <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Mapa de estabilidad de parámetros vecinos (3×3)
+                  Mapa de estabilidad de parámetros vecinos (3×3 pre-holdout)
                 </h2>
                 <span className="text-xs text-slate-500 dark:text-slate-400">
-                  Evaluación de meseta alrededor de la configuración elegida (esperanza en R y operaciones)
+                  Todas las celdas vecinas deben superar 0R con &gt;0 operaciones (sin incluir los 6m finales)
                 </span>
               </div>
+              {run.neighborGridSummary?.atBoundary && (
+                <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-1.5 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-300">
+                  Rejilla recortada ({run.neighborGridSummary.evaluatedCells}/{run.neighborGridSummary.expectedCells} celdas): algún parámetro está en su límite mínimo o máximo.
+                </div>
+              )}
               <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
                 {run.neighborHeatmap.map((cell, idx) => {
-                  const tone =
-                    cell.expectancyR > 0.05
+                  const hasTrades = cell.trades > 0;
+                  const tone = !hasTrades
+                    ? 'border-red-300 bg-red-50/80 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
+                    : cell.expectancyR > 0.05
                       ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200'
                       : cell.expectancyR > 0
                         ? 'border-teal-200 bg-teal-50/60 text-teal-900 dark:border-teal-900/60 dark:bg-teal-950/30 dark:text-teal-200'
@@ -682,8 +776,9 @@ export function ReportView({
                       </div>
                       <div className="mt-1.5 flex items-baseline justify-between font-mono">
                         <span className="text-sm font-semibold">
-                          {cell.expectancyR >= 0 ? '+' : ''}
-                          {cell.expectancyR.toFixed(3)}R
+                          {hasTrades
+                            ? `${cell.expectancyR >= 0 ? '+' : ''}${cell.expectancyR.toFixed(3)}R`
+                            : '0 ops · falla'}
                         </span>
                         <span className="text-xs opacity-80">
                           {cell.trades} ops · {cell.netUsdt >= 0 ? '+' : ''}

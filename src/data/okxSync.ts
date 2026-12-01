@@ -1,6 +1,11 @@
 import JSZip from 'jszip';
-import type { Candle, DatasetRecord, FundingPoint, InstrumentSpec } from '../types/nautilab';
-import { auditDataQuality, computeSha256Hex, parseFundingCsv } from './csvParser';
+import type { BaseTimeframe, Candle, DatasetRecord, FundingPoint, InstrumentSpec } from '../types/nautilab';
+import { auditDataQuality, parseFundingCsv } from './csvParser';
+import {
+  computeDatasetSha256,
+  isSyntheticOrContaminatedDataset,
+  timeframeToSeconds,
+} from './dataIntegrity';
 import { getInstrumentSpec, OKX_MARKETS } from './markets';
 
 export function normalizeSwapSymbol(raw: string): string {
@@ -206,19 +211,136 @@ export async function downloadFiveYearHistory(opts: {
   };
 }
 
+export function prepareOkxSyncMerge(opts: {
+  existing: DatasetRecord;
+  marketId: string;
+  timeframe: BaseTimeframe;
+  spec: InstrumentSpec;
+  fetchedCandles: Candle[];
+  fetchedFunding: FundingPoint[];
+}): {
+  mergedCandles: Candle[];
+  mergedFunding: FundingPoint[];
+  duplicatesRemoved: number;
+} {
+  const { existing, marketId, timeframe, fetchedCandles, fetchedFunding } = opts;
+
+  if (isSyntheticOrContaminatedDataset(existing)) {
+    throw new Error(
+      `Actualización rechazada: "${existing.label}" contiene datos sintéticos o contaminados. Elimínalo y usa «Descargar 5 años» para obtener datos reales de OKX.`
+    );
+  }
+  if (existing.quality.source !== 'OKX API Pública') {
+    throw new Error(
+      `Actualización rechazada: el conjunto "${existing.label}" es de origen "${existing.quality.source}". Para evitar mezclar fuentes, usa «Descargar 5 años» o importa un archivo nuevo.`
+    );
+  }
+  if (existing.market !== marketId || existing.timeframe !== timeframe) {
+    throw new Error(
+      `Actualización rechazada: el instrumento o temporalidad (${existing.market} ${existing.timeframe}) no coincide con la descarga (${marketId} ${timeframe}).`
+    );
+  }
+  if (fetchedCandles.length === 0) {
+    throw new Error('OKX no devolvió velas cerradas para este instrumento y temporalidad.');
+  }
+
+  const candleMap = new Map<number, Candle>();
+  for (const c of existing.candles) {
+    candleMap.set(c.time, c);
+  }
+  let duplicatesRemoved = 0;
+  for (const c of fetchedCandles) {
+    if (candleMap.has(c.time)) duplicatesRemoved++;
+    candleMap.set(c.time, c);
+  }
+  const mergedCandles = Array.from(candleMap.values()).sort((a, b) => a.time - b.time);
+
+  if (
+    mergedCandles.length < existing.candles.length ||
+    (existing.candles.length > 0 && mergedCandles[0].time > existing.candles[0].time)
+  ) {
+    throw new Error(
+      `Actualización abortada sin guardar: el resultado tendría menos velas (${mergedCandles.length} < ${existing.candles.length}) o un inicio posterior al del conjunto actual.`
+    );
+  }
+
+  const fundingMap = new Map<number, FundingPoint>();
+  for (const f of existing.funding) {
+    fundingMap.set(f.time, f.estimated ? { time: f.time, rate: f.rate, estimated: true } : { time: f.time, rate: f.rate });
+  }
+  for (const f of fetchedFunding) {
+    // Real fetched OKX funding overrides any prior estimated point
+    fundingMap.set(f.time, { time: f.time, rate: f.rate });
+  }
+  const mergedFunding = Array.from(fundingMap.values()).sort((a, b) => a.time - b.time);
+
+  return { mergedCandles, mergedFunding, duplicatesRemoved };
+}
+
+export function buildMergedOkxDataset(opts: {
+  existing: DatasetRecord;
+  spec: InstrumentSpec;
+  mergedCandles: Candle[];
+  mergedFunding: FundingPoint[];
+  duplicatesRemoved: number;
+  sha256: string;
+}): DatasetRecord {
+  const { existing, spec, mergedCandles, mergedFunding, duplicatesRemoved, sha256 } = opts;
+  const quality = auditDataQuality(
+    mergedCandles,
+    mergedFunding,
+    existing.timeframe,
+    'OKX API Pública',
+    sha256,
+    duplicatesRemoved,
+    0,
+    { syntheticOrContaminated: false, timestampConvention: 'close_v2' }
+  );
+
+  return {
+    ...existing,
+    id: existing.id,
+    market: existing.market,
+    label: existing.label,
+    timeframe: existing.timeframe,
+    spec,
+    candles: mergedCandles,
+    funding: mergedFunding,
+    quality,
+    startTime: mergedCandles[0].time,
+    endTime: mergedCandles[mergedCandles.length - 1].time,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 /**
- * Incremental public OKX data sync (zero API keys):
- * - Instrument specs (/api/v5/public/instruments)
- * - Closed candles (/api/v5/market/history-candles, confirm === '1')
- * - Monthly ZIP funding history (/api/v5/public/market-data-history?module=3) + recent funding fallback
+ * Incremental public OKX data sync targeted by specific DatasetRecord row (`existing.id`):
+ * - Uses existing dataset's exact timeframe (1m, 15m, 1h, 4h) and close timestamp = open + tfSec
+ * - Refuses to update synthetic or CSV-imported datasets
+ * - Never truncates history or shifts start date forward
  */
 export async function syncMarketFromOkx(
-  existing: DatasetRecord | undefined,
-  marketId: string,
+  existing: DatasetRecord,
   domain: 'www.okx.com' | 'my.okx.com',
   onProgress?: (msg: string) => void
 ): Promise<DatasetRecord> {
-  onProgress?.(`Consultando ficha de ${marketId} en ${domain}...`);
+  if (isSyntheticOrContaminatedDataset(existing)) {
+    throw new Error(
+      `No se puede actualizar "${existing.label}" desde OKX porque es un conjunto sintético o contaminado. Elimínalo y descarga históricos reales.`
+    );
+  }
+  if (existing.quality.source !== 'OKX API Pública') {
+    throw new Error(
+      `No se puede actualizar "${existing.label}" desde OKX porque su origen es "${existing.quality.source}". Para evitar mezclar fuentes, crea un nuevo conjunto con «Descargar 5 años».`
+    );
+  }
+
+  const marketId = existing.market;
+  const timeframe = existing.timeframe;
+  const tfSec = timeframeToSeconds(timeframe);
+  const okxBar = timeframe === '1h' ? '1H' : timeframe === '4h' ? '4H' : timeframe;
+
+  onProgress?.(`Consultando ficha de ${marketId} (${timeframe}) en ${domain}...`);
   const instRes = await fetch(
     `/api/okx/instruments?domain=${encodeURIComponent(domain)}&instId=${encodeURIComponent(marketId)}`
   );
@@ -236,24 +358,29 @@ export async function syncMarketFromOkx(
         lotSize: Number(rawInst.lotSz) || baseSpec.lotSize,
         fetchedAt: new Date().toISOString().slice(0, 10),
       }
-    : baseSpec;
+    : existing.spec || baseSpec;
 
-  onProgress?.(`Descargando velas cerradas (15m) de ${marketId}...`);
+  onProgress?.(`Descargando velas cerradas (${timeframe}) de ${marketId}...`);
   const collectedCandles: Candle[] = [];
   let afterCursor = '';
-  for (let page = 0; page < 8; page++) {
+  const targetOverlapSec = existing.endTime - tfSec * 5;
+  const maxPages = 40;
+
+  for (let page = 0; page < maxPages; page++) {
     const url = `/api/okx/candles?domain=${encodeURIComponent(domain)}&instId=${encodeURIComponent(
       marketId
-    )}&bar=15m&limit=300${afterCursor ? `&after=${afterCursor}` : ''}`;
+    )}&bar=${encodeURIComponent(okxBar)}&limit=300${afterCursor ? `&after=${afterCursor}` : ''}`;
     const cRes = await fetch(url);
     if (!cRes.ok) break;
     const cJson = (await cRes.json()) as { data?: string[][] };
     const rows = cJson.data || [];
     if (rows.length === 0) break;
+    let oldestCloseInPage = Number.POSITIVE_INFINITY;
     for (const row of rows) {
       const openMs = Number(row[0]);
       if (!Number.isFinite(openMs)) continue;
-      const closeSec = Math.floor(openMs / 1000) + 900;
+      const closeSec = Math.floor(openMs / 1000) + tfSec;
+      if (closeSec < oldestCloseInPage) oldestCloseInPage = closeSec;
       collectedCandles.push({
         time: closeSec,
         open: Number(row[1]),
@@ -265,19 +392,20 @@ export async function syncMarketFromOkx(
       });
     }
     afterCursor = rows[rows.length - 1][0];
-    onProgress?.(`Descargadas ${collectedCandles.length} velas públicas de OKX...`);
+    onProgress?.(`Descargadas ${collectedCandles.length} velas públicas (${timeframe}) de OKX...`);
+    if (oldestCloseInPage <= targetOverlapSec) break;
   }
 
-  // Try monthly ZIP funding archive (module=3) in <=8-month chunks, then merge recent funding API
+  // Monthly ZIP funding archive (module=3) + recent funding API
   const collectedFunding: FundingPoint[] = [];
   onProgress?.(`Consultando archivos mensuales ZIP de funding para ${marketId}...`);
   try {
     const endMs = Date.now();
-    const beginMs = endMs - 240 * 86400 * 1000;
+    const beginMs = Math.max(existing.startTime * 1000, endMs - 240 * 86400 * 1000);
     const histRes = await fetch(
       `/api/okx/market-data-history?domain=${encodeURIComponent(domain)}&instId=${encodeURIComponent(
         marketId
-      )}&begin=${beginMs}&end=${endMs}`
+      )}&begin=${Math.floor(beginMs)}&end=${endMs}`
     );
     if (histRes.ok) {
       const histJson = (await histRes.json()) as {
@@ -291,7 +419,7 @@ export async function syncMarketFromOkx(
           }
         }
       }
-      for (const zipUrl of urls.slice(0, 6)) {
+      for (const zipUrl of urls.slice(0, 8)) {
         const zRes = await fetch(`/api/okx/proxy-zip?url=${encodeURIComponent(zipUrl)}`);
         if (!zRes.ok) continue;
         const zipBuf = await zRes.arrayBuffer();
@@ -328,56 +456,22 @@ export async function syncMarketFromOkx(
     }
   }
 
-  if (collectedCandles.length === 0) {
-    throw new Error('OKX no devolvió velas cerradas para este instrumento.');
-  }
+  const { mergedCandles, mergedFunding, duplicatesRemoved } = prepareOkxSyncMerge({
+    existing,
+    marketId,
+    timeframe,
+    spec,
+    fetchedCandles: collectedCandles,
+    fetchedFunding: collectedFunding,
+  });
 
-  const candleMap = new Map<number, Candle>();
-  if (existing && existing.market === marketId && existing.timeframe === '15m') {
-    for (const c of existing.candles) candleMap.set(c.time, c);
-  }
-  let duplicatesRemoved = 0;
-  for (const c of collectedCandles) {
-    if (candleMap.has(c.time)) duplicatesRemoved++;
-    candleMap.set(c.time, c);
-  }
-  const mergedCandles = Array.from(candleMap.values()).sort((a, b) => a.time - b.time);
-
-  const fundingMap = new Map<number, number>();
-  if (existing && existing.market === marketId) {
-    for (const f of existing.funding) fundingMap.set(f.time, f.rate);
-  }
-  for (const f of collectedFunding) {
-    fundingMap.set(f.time, f.rate);
-  }
-  const mergedFunding = Array.from(fundingMap.entries())
-    .map(([time, rate]) => ({ time, rate }))
-    .sort((a, b) => a.time - b.time);
-
-  const sha = await computeSha256Hex(
-    `${marketId}:${mergedCandles.length}:${mergedCandles[0].time}:${mergedCandles[mergedCandles.length - 1].time}`
-  );
-  const quality = auditDataQuality(
+  const sha = await computeDatasetSha256(mergedCandles, mergedFunding);
+  return buildMergedOkxDataset({
+    existing,
+    spec,
     mergedCandles,
     mergedFunding,
-    '15m',
-    'OKX API Pública',
-    sha,
     duplicatesRemoved,
-    0
-  );
-
-  return {
-    id: existing?.id || `okx_${marketId}`,
-    market: marketId,
-    label: `${marketId} · OKX Sincronizado`,
-    timeframe: '15m',
-    spec,
-    candles: mergedCandles,
-    funding: mergedFunding,
-    quality,
-    startTime: mergedCandles[0].time,
-    endTime: mergedCandles[mergedCandles.length - 1].time,
-    updatedAt: new Date().toISOString(),
-  };
+    sha256: sha,
+  });
 }

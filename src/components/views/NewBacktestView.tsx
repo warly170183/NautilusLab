@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Play, Square } from 'lucide-react';
 import { Plus } from 'lucide-react';
-import { STRATEGY_DEFINITIONS } from '../../engine/strategies';
+import { checkTimeframeCompatibility, STRATEGY_DEFINITIONS } from '../../engine/strategies';
+import {
+  auditFundingCoverage,
+  isLegacyOpenTimestampImport,
+  isSyntheticOrContaminatedDataset,
+  isSyntheticOrContaminatedRun,
+} from '../../data/dataIntegrity';
 import type {
   BacktestRequestConfig,
   BacktestRun,
@@ -108,18 +114,21 @@ export function NewBacktestView({
   const [runMode, setRunMode] = useState<'simple' | 'walk_forward'>('walk_forward');
   const [seed, setSeed] = useState<number>(42);
 
-  // Spec rule (p. 8): Final 6-month holdout runs only ONCE per strategy version
-  const finalHoldoutLockedForVersion = useMemo(() => {
+  // Holdout contamination check across ALL versions for the same (strategy, market, overlapping final 6m tail)
+  const finalHoldoutContaminatedPreview = useMemo(() => {
     if (!selectedDataset || runMode !== 'walk_forward') return false;
-    return runs.some(
-      (r) =>
-        r.config.strategy === strategy &&
-        r.config.market === selectedDataset.market &&
-        (r.config.strategyVersion || 'v1') === strategyVersion &&
-        r.config.runMode === 'walk_forward' &&
-        r.metrics.finalTestExpectancyR !== null
-    );
-  }, [runs, strategy, selectedDataset, strategyVersion, runMode]);
+    const endTs = Math.floor(new Date(`${endDate}T23:59:59Z`).getTime() / 1000);
+    const finalStartTs = endTs - 180 * 86400;
+    return runs.some((r) => {
+      if (isSyntheticOrContaminatedRun(r, datasets)) return false;
+      if (r.config.strategy !== strategy || r.config.market !== selectedDataset.market) return false;
+      if (r.config.runMode !== 'walk_forward' || r.metrics.finalTestExpectancyR === null) return false;
+      if (r.config.startDate === startDate && r.config.endDate === endDate) return true;
+      const priorEndTs = Math.floor(new Date(`${r.config.endDate}T23:59:59Z`).getTime() / 1000);
+      const priorFinalStartTs = priorEndTs - 180 * 86400;
+      return finalStartTs <= priorEndTs && priorFinalStartTs <= endTs;
+    });
+  }, [runs, datasets, strategy, selectedDataset, runMode, startDate, endDate]);
 
   const bumpNextVersion = () => {
     const match = strategyVersion.match(/^v(\d+)$/i);
@@ -152,9 +161,49 @@ export function NewBacktestView({
   const [maxDrawdownPct, setMaxDrawdownPct] = useState<number>(20);
   const [minPositiveWfRatio, setMinPositiveWfRatio] = useState<number>(0.6);
 
+  const isSelectedSynthetic = isSyntheticOrContaminatedDataset(selectedDataset);
+  const isSelectedLegacyTs = isLegacyOpenTimestampImport(selectedDataset);
+
+  const tfCompat = useMemo(() => {
+    if (!selectedDataset) {
+      return { ok: true, minRequiredTf: '15m' as const };
+    }
+    return checkTimeframeCompatibility(
+      selectedDataset.timeframe,
+      strategy,
+      selectedCustomStrategy,
+      useHmmFilter
+    );
+  }, [selectedDataset, strategy, selectedCustomStrategy, useHmmFilter]);
+
+  const periodFundingAudit = useMemo(() => {
+    if (!selectedDataset) {
+      return {
+        fundingPointsInPeriod: 0,
+        estimatedFundingPoints: 0,
+        missingFundingIntervals: 0,
+        fundingBlocked: true,
+        blockReason: 'No hay ningún conjunto histórico seleccionado.',
+      };
+    }
+    const startTs = Math.floor(new Date(`${startDate}T00:00:00Z`).getTime() / 1000);
+    const endTs = Math.floor(new Date(`${endDate}T23:59:59Z`).getTime() / 1000);
+    const sliced = selectedDataset.candles.filter((c) => c.time >= startTs && c.time <= endTs);
+    if (sliced.length < 2) {
+      return {
+        fundingPointsInPeriod: 0,
+        estimatedFundingPoints: 0,
+        missingFundingIntervals: 0,
+        fundingBlocked: false,
+      };
+    }
+    const sortedFunding = [...selectedDataset.funding].sort((a, b) => a.time - b.time);
+    return auditFundingCoverage(sliced, sortedFunding, startTs, endTs);
+  }, [selectedDataset, startDate, endDate]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDataset) return;
+    if (!selectedDataset || isSelectedSynthetic || !tfCompat.ok || periodFundingAudit.fundingBlocked) return;
     onStartBacktest({
       datasetId: selectedDataset.id,
       market: selectedDataset.market,
@@ -218,7 +267,12 @@ export function NewBacktestView({
           ) : (
             <button
               type="submit"
-              disabled={!selectedDataset || selectedDataset.quality.fundingBlocked || finalHoldoutLockedForVersion}
+              disabled={
+                !selectedDataset ||
+                isSelectedSynthetic ||
+                !tfCompat.ok ||
+                periodFundingAudit.fundingBlocked
+              }
               className="inline-flex items-center gap-2 rounded-lg bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
@@ -228,18 +282,11 @@ export function NewBacktestView({
         </div>
       </div>
 
-      {finalHoldoutLockedForVersion && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+      {finalHoldoutContaminatedPreview && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
           <span>
-            La prueba final de 6 meses ya fue ejecutada para <strong>{strategy} {strategyVersion}</strong> en {selectedDataset?.market}. Para evitar reajustar sobre ese tramo, crea una nueva versión.
+            Aviso: la prueba final de 6 meses ya fue evaluada anteriormente para <strong>{strategy}</strong> en <strong>{selectedDataset?.market}</strong> en este periodo (o un tramo final solapado). Si lanzas esta ejecución —incluso cambiando de versión ({strategyVersion})—, quedará marcada como <strong>Prueba final contaminada</strong> y no podrá recibir «Candidata a demo».
           </span>
-          <button
-            type="button"
-            onClick={bumpNextVersion}
-            className="rounded-md bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 whitespace-nowrap"
-          >
-            Pasar a siguiente versión
-          </button>
         </div>
       )}
 
@@ -266,11 +313,48 @@ export function NewBacktestView({
         </div>
       )}
 
-      {selectedDataset?.quality.fundingBlocked && (
+      {isSelectedSynthetic && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span className="rounded border border-red-300 bg-red-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
+            SINTÉTICO O CONTAMINADO
+          </span>
+          <span>
+            No válido: datos sintéticos. Elimina este conjunto en la pestaña Datos y descarga o importa datos reales.
+          </span>
+        </div>
+      )}
+
+      {isSelectedLegacyTs && (
         <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
-            Este conjunto está bloqueado para backtest: {selectedDataset.quality.blockReason} Adjunta un archivo de funding en la pestaña Datos.
+            Este archivo CSV/JSON fue importado antes de unificar el formato interno a hora de cierre UTC. Reimpórtalo en Datos indicando si su columna temporal era de apertura o cierre.
+          </span>
+        </div>
+      )}
+
+      {selectedDataset && !isSelectedSynthetic && !tfCompat.ok && (
+        <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>{tfCompat.reason}</span>
+        </div>
+      )}
+
+      {!isSelectedSynthetic && periodFundingAudit.fundingBlocked && (
+        <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>
+            Este periodo ({startDate} → {endDate}) está bloqueado para backtest: {periodFundingAudit.blockReason} Selecciona otro rango o adjunta un CSV de funding en Datos.
+          </span>
+        </div>
+      )}
+
+      {!isSelectedSynthetic && !periodFundingAudit.fundingBlocked && periodFundingAudit.estimatedFundingPoints > 0 && (
+        <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/20 dark:text-amber-300">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>
+            Atención: el periodo seleccionado incluye {periodFundingAudit.estimatedFundingPoints.toLocaleString('es-ES')} registros de funding estimados al 0,01% (veredicto máximo permitido: «Insuficiente» si afectan al tramo fuera de muestra).
           </span>
         </div>
       )}
@@ -421,11 +505,16 @@ export function NewBacktestView({
                   onChange={(e) => setDatasetId(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
-                  {datasets.map((ds) => (
-                    <option key={ds.id} value={ds.id}>
-                      {ds.label} · {ds.candles.length.toLocaleString('es-ES')} velas ({ds.timeframe})
-                    </option>
-                  ))}
+                  {datasets.length === 0 ? (
+                    <option value="">Catálogo vacío — descarga o importa históricos en Datos</option>
+                  ) : (
+                    datasets.map((ds) => (
+                      <option key={ds.id} value={ds.id}>
+                        {isSyntheticOrContaminatedDataset(ds) ? '[SINTÉTICO O CONTAMINADO] ' : ''}
+                        {ds.label} · {ds.candles.length.toLocaleString('es-ES')} velas ({ds.timeframe})
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
 
@@ -622,6 +711,9 @@ export function NewBacktestView({
                   onChange={(e) => setMaxConsecutiveLosses(Number(e.target.value) || 0)}
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-mono dark:border-slate-700 dark:bg-slate-950"
                 />
+                <span className="mt-0.5 block text-[11px] text-slate-500 dark:text-slate-400">
+                  Se reinicia al empezar cada día UTC (00:00) o tras una operación ganadora.
+                </span>
               </div>
             </div>
 

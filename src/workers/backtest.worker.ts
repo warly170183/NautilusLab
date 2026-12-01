@@ -1,4 +1,4 @@
-import { executeBacktestPipeline } from '../engine/backtestEngine';
+import { executeBacktestPipeline, type PriorRunHoldoutRef } from '../engine/backtestEngine';
 import type { BacktestRequestConfig, DatasetRecord } from '../types/nautilab';
 
 export interface WorkerRequestMessage {
@@ -6,6 +6,7 @@ export interface WorkerRequestMessage {
   dataset: DatasetRecord;
   config: BacktestRequestConfig;
   attemptNumber: number;
+  priorRuns?: PriorRunHoldoutRef[];
 }
 
 export type WorkerResponseMessage =
@@ -25,7 +26,8 @@ self.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
       (pct, stage) => {
         const resp: WorkerResponseMessage = { type: 'PROGRESS', pct, stage };
         self.postMessage(resp);
-      }
+      },
+      { priorRuns: msg.priorRuns }
     );
     const done: WorkerResponseMessage = { type: 'DONE', run };
     self.postMessage(done);

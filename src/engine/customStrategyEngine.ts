@@ -1,4 +1,5 @@
 import type {
+  BaseTimeframe,
   BuiltInStrategyCode,
   Candle,
   CustomRiskPlan,
@@ -10,8 +11,8 @@ import type {
   StrategyConditionRule,
   StrategyParamSchema,
 } from '../types/nautilab';
+import { timeframeToSeconds } from '../data/dataIntegrity';
 import {
-  aggregateTimeframeCausal,
   computeADX,
   computeATR,
   computeBollinger,
@@ -22,6 +23,7 @@ import {
   computeSMA,
   computeStochastic,
   computeSupertrend,
+  resolveCausalSeriesForTf,
 } from './indicators';
 import type { StrategyPositionManageAction, StrategySignalPlan } from './strategies';
 
@@ -184,10 +186,35 @@ export function buildCustomStrategyMeta(def: CustomStrategyDefinition): CustomSt
   return {
     ...def,
     timeframes: Array.from(tfSet),
+    minDatasetTimeframe: getCustomStrategyMinTimeframe(def),
     exitSummary,
     rulesSummary,
     params,
   };
+}
+
+function ruleTfToSeconds(tf: RuleTimeframe): number {
+  if (tf === '15m') return 900;
+  if (tf === '1h') return 3600;
+  if (tf === '4h') return 14400;
+  return 86400;
+}
+
+export function getCustomStrategyMinTimeframe(def: CustomStrategyDefinition): BaseTimeframe {
+  let minSec = ruleTfToSeconds(def.baseTimeframe);
+  const rules = [
+    ...def.longConditions,
+    ...(def.mirrorShorts ? [] : def.shortConditions),
+  ];
+  for (const r of rules) {
+    minSec = Math.min(minSec, ruleTfToSeconds(r.left.timeframe));
+    if (r.right?.kind === 'indicator') {
+      minSec = Math.min(minSec, ruleTfToSeconds(r.right.timeframe));
+    }
+  }
+  if (minSec <= 900) return '15m';
+  if (minSec <= 3600) return '1h';
+  return '4h';
 }
 
 function mirrorIndicator(ind: RuleIndicatorType): RuleIndicatorType {
@@ -510,10 +537,13 @@ export function cloneBuiltInToCustomTemplate(code: BuiltInStrategyCode): CustomS
 // ---------- Causal Multi-Timeframe Evaluation Cache ----------
 
 export interface CustomEvalCache {
+  baseTimeframe: BaseTimeframe;
+  execTimeframe: RuleTimeframe;
   barsByTf: Record<RuleTimeframe, Candle[]>;
   idxAtBaseByTf: Record<RuleTimeframe, number[]>;
+  prevTriggerBaseIdx: number[];
   seriesCache: Map<string, (number | null)[]>;
-  atrBase: (number | null)[];
+  atrExecTf: (number | null)[];
 }
 
 function getSeriesForRef(cache: CustomEvalCache, ref: RuleIndicatorRef): (number | null)[] {
@@ -627,38 +657,57 @@ function getSeriesForRef(cache: CustomEvalCache, ref: RuleIndicatorRef): (number
 
 export function buildCustomEvalCache(
   baseBars: Candle[],
-  def: CustomStrategyDefinition
+  def: CustomStrategyDefinition,
+  baseTimeframe: BaseTimeframe = '15m'
 ): CustomEvalCache {
-  const baseDelta = baseBars.length >= 2 ? baseBars[1].time - baseBars[0].time : 900;
-  const agg15m =
-    baseDelta <= 900
-      ? { bars: baseBars, closedIndexAtBase: baseBars.map((_, i) => i) }
-      : aggregateTimeframeCausal(baseBars, 900);
-  const agg1h =
-    baseDelta === 3600
-      ? { bars: baseBars, closedIndexAtBase: baseBars.map((_, i) => i) }
-      : aggregateTimeframeCausal(baseBars, 3600);
-  const agg4h =
-    baseDelta === 14400
-      ? { bars: baseBars, closedIndexAtBase: baseBars.map((_, i) => i) }
-      : aggregateTimeframeCausal(baseBars, 14400);
-  const agg1d = aggregateTimeframeCausal(baseBars, 86400);
+  const minTf = getCustomStrategyMinTimeframe(def);
+  if (timeframeToSeconds(baseTimeframe) > timeframeToSeconds(minTf)) {
+    throw new Error(
+      `La estrategia "${def.code}" requiere velas de ${minTf} o menor, pero los datos están en ${baseTimeframe}. Descarga históricos en ${minTf} (o 1m) en Datos.`
+    );
+  }
+
+  const agg15m = resolveCausalSeriesForTf(baseBars, baseTimeframe, 900);
+  const agg1h = resolveCausalSeriesForTf(baseBars, baseTimeframe, 3600);
+  const agg4h = resolveCausalSeriesForTf(baseBars, baseTimeframe, 14400);
+  const agg1d = resolveCausalSeriesForTf(baseBars, baseTimeframe, 86400);
+
+  const barsByTf: Record<RuleTimeframe, Candle[]> = {
+    '15m': agg15m.bars,
+    '1h': agg1h.bars,
+    '4h': agg4h.bars,
+    '1d': agg1d.bars,
+  };
+  const idxAtBaseByTf: Record<RuleTimeframe, number[]> = {
+    '15m': agg15m.closedIndexAtBase,
+    '1h': agg1h.closedIndexAtBase,
+    '4h': agg4h.closedIndexAtBase,
+    '1d': agg1d.closedIndexAtBase,
+  };
+
+  // Record for each base bar the immediately preceding base bar where def.baseTimeframe closed
+  const triggerIdxArr = idxAtBaseByTf[def.baseTimeframe];
+  const prevTriggerBaseIdx = new Array<number>(baseBars.length).fill(-1);
+  let lastTriggerCloseBase = -1;
+  for (let b = 0; b < baseBars.length; b++) {
+    const currTfIdx = triggerIdxArr[b];
+    const prevTfIdx = b > 0 ? triggerIdxArr[b - 1] : -1;
+    if (currTfIdx >= 0 && currTfIdx !== prevTfIdx) {
+      prevTriggerBaseIdx[b] = lastTriggerCloseBase;
+      lastTriggerCloseBase = b;
+    } else {
+      prevTriggerBaseIdx[b] = lastTriggerCloseBase;
+    }
+  }
 
   const cache: CustomEvalCache = {
-    barsByTf: {
-      '15m': agg15m.bars,
-      '1h': agg1h.bars,
-      '4h': agg4h.bars,
-      '1d': agg1d.bars,
-    },
-    idxAtBaseByTf: {
-      '15m': agg15m.closedIndexAtBase,
-      '1h': agg1h.closedIndexAtBase,
-      '4h': agg4h.closedIndexAtBase,
-      '1d': agg1d.closedIndexAtBase,
-    },
+    baseTimeframe,
+    execTimeframe: def.baseTimeframe,
+    barsByTf,
+    idxAtBaseByTf,
+    prevTriggerBaseIdx,
     seriesCache: new Map(),
-    atrBase: computeATR(baseBars, 14),
+    atrExecTf: computeATR(barsByTf[def.baseTimeframe], 14),
   };
 
   // Warm up series referenced in rules
@@ -678,20 +727,24 @@ export function buildCustomEvalCache(
 function evalSingleRule(
   cache: CustomEvalCache,
   baseIdx: number,
+  prevBaseIdx: number,
   rule: StrategyConditionRule
 ): boolean {
-  const iLeft = cache.idxAtBaseByTf[rule.left.timeframe][baseIdx];
-  if (iLeft < 1) return false;
+  const iLeftCurr = cache.idxAtBaseByTf[rule.left.timeframe][baseIdx];
+  if (iLeftCurr < 0) return false;
   const leftSeries = getSeriesForRef(cache, rule.left);
-  const lCurr = leftSeries[iLeft];
-  const lPrev = leftSeries[iLeft - 1];
+  const lCurr = leftSeries[iLeftCurr];
   if (lCurr === null || lCurr === undefined) return false;
 
+  const iLeftPrev = prevBaseIdx >= 0 ? cache.idxAtBaseByTf[rule.left.timeframe][prevBaseIdx] : -1;
+  const lPrev = iLeftPrev >= 0 ? (leftSeries[iLeftPrev] ?? null) : null;
+
   if (rule.operator === 'rising') {
-    return lPrev !== null && lPrev !== undefined && lCurr > lPrev;
+    // Fires strictly on the closing bar of rule.left.timeframe (when lPrev differs from prior TF close)
+    return iLeftPrev >= 0 && iLeftCurr !== iLeftPrev && lPrev !== null && lCurr > lPrev;
   }
   if (rule.operator === 'falling') {
-    return lPrev !== null && lPrev !== undefined && lCurr < lPrev;
+    return iLeftPrev >= 0 && iLeftCurr !== iLeftPrev && lPrev !== null && lCurr < lPrev;
   }
 
   if (!rule.right) return false;
@@ -703,11 +756,12 @@ function evalSingleRule(
     rCurr = rule.right.value;
     rPrev = rule.right.value;
   } else {
-    const iRight = cache.idxAtBaseByTf[rule.right.timeframe][baseIdx];
-    if (iRight < 1) return false;
+    const iRightCurr = cache.idxAtBaseByTf[rule.right.timeframe][baseIdx];
+    if (iRightCurr < 0) return false;
     const rightSeries = getSeriesForRef(cache, rule.right);
-    rCurr = rightSeries[iRight] ?? null;
-    rPrev = rightSeries[iRight - 1] ?? null;
+    rCurr = rightSeries[iRightCurr] ?? null;
+    const iRightPrev = prevBaseIdx >= 0 ? cache.idxAtBaseByTf[rule.right.timeframe][prevBaseIdx] : -1;
+    rPrev = iRightPrev >= 0 ? (rightSeries[iRightPrev] ?? null) : null;
   }
 
   if (rCurr === null || !Number.isFinite(rCurr)) return false;
@@ -722,53 +776,56 @@ function evalSingleRule(
     case 'lte':
       return lCurr <= rCurr;
     case 'crosses_above':
-      return lPrev !== null && lPrev !== undefined && rPrev !== null && lPrev <= rPrev && lCurr > rCurr;
+      return lPrev !== null && rPrev !== null && lPrev <= rPrev && lCurr > rCurr;
     case 'crosses_below':
-      return lPrev !== null && lPrev !== undefined && rPrev !== null && lPrev >= rPrev && lCurr < rCurr;
+      return lPrev !== null && rPrev !== null && lPrev >= rPrev && lCurr < rCurr;
   }
 }
 
 function evalRuleGroup(
   cache: CustomEvalCache,
   baseIdx: number,
+  prevBaseIdx: number,
   rules: StrategyConditionRule[],
   logic: 'AND' | 'OR'
 ): boolean {
   if (rules.length === 0) return false;
   if (logic === 'AND') {
     for (const r of rules) {
-      if (!evalSingleRule(cache, baseIdx, r)) return false;
+      if (!evalSingleRule(cache, baseIdx, prevBaseIdx, r)) return false;
     }
     return true;
   }
   for (const r of rules) {
-    if (evalSingleRule(cache, baseIdx, r)) return true;
+    if (evalSingleRule(cache, baseIdx, prevBaseIdx, r)) return true;
   }
   return false;
 }
 
 export function evaluateCustomStrategyAtBar(
   cache: CustomEvalCache,
-  baseBars: Candle[],
+  _baseBars: Candle[],
   baseIdx: number,
   def: CustomStrategyDefinition,
   params: Record<string, number>
 ): StrategySignalPlan | null {
-  if (baseIdx < 2) return null;
+  if (baseIdx < 1) return null;
 
-  // Trigger only when the strategy's baseTimeframe closes cleanly (prevent duplicate firing on sub-bars)
+  // Trigger strictly when def.baseTimeframe closes cleanly
   const triggerTf: RuleTimeframe = def.baseTimeframe;
   const idxCurr = cache.idxAtBaseByTf[triggerTf][baseIdx];
   const idxPrev = cache.idxAtBaseByTf[triggerTf][baseIdx - 1];
-  if (idxCurr <= 0 || idxCurr === idxPrev) return null;
+  const prevBaseIdx = cache.prevTriggerBaseIdx[baseIdx];
+  if (idxCurr <= 0 || idxCurr === idxPrev || prevBaseIdx < 0) return null;
 
-  const atr = cache.atrBase[baseIdx];
-  const close = baseBars[baseIdx].close;
-  if (atr === null || atr <= 0 || !Number.isFinite(close) || close <= 0) return null;
+  const atr = cache.atrExecTf[idxCurr];
+  const close = cache.barsByTf[triggerTf][idxCurr]?.close;
+  if (atr === null || atr === undefined || atr <= 0 || !Number.isFinite(close) || close <= 0) return null;
 
   const stopVal = Math.max(0.1, params.stopValue ?? def.riskPlan.stopValue);
   const targetVal = Math.max(0.2, params.targetValue ?? def.riskPlan.targetValue);
   const maxHoldBars = Math.max(4, Math.round(params.maxHoldBars ?? def.riskPlan.maxHoldBars));
+  const maxHoldDurationSec = maxHoldBars * ruleTfToSeconds(triggerTf);
 
   const stopDist =
     def.riskPlan.stopType === 'atr' ? stopVal * atr : close * (stopVal / 100);
@@ -782,13 +839,14 @@ export function evaluateCustomStrategyAtBar(
       : close * (targetVal / 100);
 
   if (def.directionMode !== 'short_only') {
-    const longHit = evalRuleGroup(cache, baseIdx, def.longConditions, def.longLogic);
+    const longHit = evalRuleGroup(cache, baseIdx, prevBaseIdx, def.longConditions, def.longLogic);
     if (longHit) {
       return {
         side: 'long',
         stopPrice: close - stopDist,
         targetPrice: close + targetDist,
         maxHoldBars,
+        maxHoldDurationSec,
         label: `${def.code} Largo`,
       };
     }
@@ -799,13 +857,14 @@ export function evaluateCustomStrategyAtBar(
       ? def.longConditions.map(mirrorConditionRule)
       : def.shortConditions;
     const shortLogic = def.mirrorShorts ? def.longLogic : def.shortLogic;
-    const shortHit = evalRuleGroup(cache, baseIdx, shortRules, shortLogic);
+    const shortHit = evalRuleGroup(cache, baseIdx, prevBaseIdx, shortRules, shortLogic);
     if (shortHit) {
       return {
         side: 'short',
         stopPrice: close + stopDist,
         targetPrice: close - targetDist,
         maxHoldBars,
+        maxHoldDurationSec,
         label: `${def.code} Corto`,
       };
     }
@@ -816,7 +875,7 @@ export function evaluateCustomStrategyAtBar(
 
 export function manageCustomOpenPosition(
   cache: CustomEvalCache,
-  baseBars: Candle[],
+  _baseBars: Candle[],
   baseIdx: number,
   def: CustomStrategyDefinition,
   side: 'long' | 'short',
@@ -825,9 +884,14 @@ export function manageCustomOpenPosition(
   const trailMult = def.riskPlan.trailingAtrMult;
   if (!trailMult || trailMult <= 0 || baseIdx < 1) return null;
 
-  const atr = cache.atrBase[baseIdx];
-  if (atr === null || atr <= 0) return null;
-  const close = baseBars[baseIdx].close;
+  const triggerTf: RuleTimeframe = def.baseTimeframe;
+  const idxCurr = cache.idxAtBaseByTf[triggerTf][baseIdx];
+  const idxPrev = cache.idxAtBaseByTf[triggerTf][baseIdx - 1];
+  if (idxCurr <= 0 || idxCurr === idxPrev) return null;
+
+  const atr = cache.atrExecTf[idxCurr];
+  const close = cache.barsByTf[triggerTf][idxCurr]?.close;
+  if (atr === null || atr === undefined || atr <= 0 || !Number.isFinite(close)) return null;
 
   if (side === 'long') {
     const candidate = close - trailMult * atr;

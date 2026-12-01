@@ -14,6 +14,7 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
+import { CURRENT_ENGINE_VERSION } from '../../engine/backtestEngine';
 import {
   buildCustomStrategyMeta,
   buildDefaultParamsFromRisk,
@@ -1253,40 +1254,59 @@ export function StrategiesView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                      {titanResults.slice(0, 12).map((r) => (
-                        <tr key={r.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
-                          <td className="px-4 py-2.5">
-                            <div className="font-medium text-slate-900 dark:text-slate-100">
-                              {r.strategyCode} · {r.market}
-                            </div>
-                            <div className="font-mono text-[11px] text-slate-400">
-                              {r.totalTrades} ops · {r.netUsdt.toFixed(1)} USDT
-                            </div>
-                          </td>
-                          <td className="px-4 py-2.5 font-medium">
-                            <span
-                              className={
-                                r.verdict === 'Candidata a demo'
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : r.verdict === 'Descartada'
-                                  ? 'text-red-600 dark:text-red-400'
-                                  : 'text-amber-600 dark:text-amber-400'
-                              }
-                            >
-                              {r.verdict}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono tabular-nums">
-                            {r.expectancyR.toFixed(3)}R
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono tabular-nums">
-                            {r.profitFactor.toFixed(2)}
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono tabular-nums">
-                            {r.maxDrawdownPct.toFixed(1)}%
-                          </td>
-                        </tr>
-                      ))}
+                      {titanResults.slice(0, 12).map((r) => {
+                        const isLegacyTitan = !r.engineVersion || r.engineVersion !== CURRENT_ENGINE_VERSION;
+                        const isSynthTitan = r.dataSource === 'Archivo Local Semilla';
+                        return (
+                          <tr key={r.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                            <td className="px-4 py-2.5">
+                              <div className="font-medium text-slate-900 dark:text-slate-100">
+                                {r.strategyCode} · {r.market}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400">
+                                {r.totalTrades} ops · {r.netUsdt.toFixed(1)} USDT
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 font-medium">
+                              {isSynthTitan ? (
+                                <span className="text-red-600 dark:text-red-400">
+                                  No válido (sintético)
+                                </span>
+                              ) : isLegacyTitan ? (
+                                <span className="text-red-600 dark:text-red-400">
+                                  Motor antiguo (no válido)
+                                </span>
+                              ) : (
+                                <span
+                                  className={
+                                    r.verdict === 'Candidata a demo'
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : r.verdict === 'Descartada'
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-amber-600 dark:text-amber-400'
+                                  }
+                                >
+                                  {r.verdict}
+                                </span>
+                              )}
+                              {r.hasEstimatedFunding && (
+                                <div className="text-[10px] font-normal text-amber-600 dark:text-amber-400">
+                                  Con funding estimado ({r.estimatedFundingPoints ?? '?'})
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                              {r.expectancyR.toFixed(3)}R
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                              {r.profitFactor.toFixed(2)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                              {r.maxDrawdownPct.toFixed(1)}%
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

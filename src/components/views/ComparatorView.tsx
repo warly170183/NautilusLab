@@ -1,17 +1,20 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpDown } from 'lucide-react';
-import type { BacktestRun } from '../../types/nautilab';
+import { isLegacyEngineRun } from '../../engine/backtestEngine';
+import { isSyntheticOrContaminatedRun } from '../../data/dataIntegrity';
+import type { BacktestRun, DatasetRecord } from '../../types/nautilab';
 import { MultiEquityChart } from '../charts/MultiEquityChart';
 
 interface Props {
   runs: BacktestRun[];
+  datasets?: DatasetRecord[];
   dark: boolean;
   onOpenReport: (runId: string) => void;
 }
 
 type SortKey = 'netUsdt' | 'expectancyR' | 'profitFactor' | 'maxDrawdownPct' | 'sharpe' | 'totalTrades';
 
-export function ComparatorView({ runs, dark, onOpenReport }: Props) {
+export function ComparatorView({ runs, datasets, dark, onOpenReport }: Props) {
   const [sortBy, setSortBy] = useState<SortKey>('expectancyR');
   const [sortDesc, setSortDesc] = useState(true);
 
@@ -182,6 +185,8 @@ export function ComparatorView({ runs, dark, onOpenReport }: Props) {
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
                   {activeGroup.map((r) => {
                     const checked = selectedRunIds.includes(r.id);
+                    const isSynth = isSyntheticOrContaminatedRun(r, datasets);
+                    const isLegacy = isLegacyEngineRun(r);
                     return (
                       <tr
                         key={r.id}
@@ -210,17 +215,44 @@ export function ComparatorView({ runs, dark, onOpenReport }: Props) {
                           {r.config.costs.useHmmFilter ? 'Activo' : 'Desactivado'}
                         </td>
                         <td className="px-4 py-3 font-sans font-medium">
-                          <span
-                            className={
-                              r.verdict === 'Candidata a demo'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : r.verdict === 'Insuficiente'
-                                  ? 'text-amber-600 dark:text-amber-400'
-                                  : 'text-red-600 dark:text-red-400'
-                            }
-                          >
-                            {r.verdict}
-                          </span>
+                          {isSynth ? (
+                            <div className="space-y-0.5">
+                              <span className="inline-block rounded border border-red-300 bg-red-100 px-1 py-0.5 text-[9px] font-bold uppercase text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
+                                SINTÉTICO O CONTAMINADO
+                              </span>
+                              <div className="text-[11px] text-red-600 dark:text-red-400">
+                                No válido: datos sintéticos
+                              </div>
+                            </div>
+                          ) : isLegacy ? (
+                            <div className="space-y-0.5">
+                              <span className="inline-block rounded border border-red-300 bg-red-100 px-1 py-0.5 text-[9px] font-bold uppercase text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
+                                MOTOR ANTIGUO
+                              </span>
+                              <div className="text-[11px] text-red-600 dark:text-red-400">
+                                Motor antiguo: veredicto no válido
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="space-y-0.5">
+                              <span
+                                className={
+                                  r.verdict === 'Candidata a demo'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : r.verdict === 'Insuficiente'
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : 'text-red-600 dark:text-red-400'
+                                }
+                              >
+                                {r.verdict}
+                              </span>
+                              {r.finalTestContaminated && (
+                                <div className="text-[10px] font-semibold uppercase text-red-600 dark:text-red-400">
+                                  Prueba final contaminada
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right">{r.metrics.totalTrades}</td>
                         <td className="px-4 py-3 text-right">{r.metrics.expectancyR.toFixed(3)}R</td>

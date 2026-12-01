@@ -39,6 +39,7 @@ export interface Candle {
 export interface FundingPoint {
   time: number; // UTC epoch seconds
   rate: number; // decimal e.g. 0.0001 = 0.01%
+  estimated?: boolean;
 }
 
 export interface DataQualityReport {
@@ -47,11 +48,15 @@ export interface DataQualityReport {
   duplicatesRemoved: number;
   incoherentBars: number;
   fundingPoints: number;
+  estimatedFundingPoints?: number;
   missingFundingIntervals: number;
   fundingBlocked: boolean;
   blockReason?: string;
   sha256: string;
   source: 'OKX API Pública' | 'CSV/JSON Importado' | 'Archivo Local Semilla';
+  syntheticOrContaminated?: boolean;
+  timestampConvention?: 'close_v2';
+  importedTimestampType?: 'open' | 'close';
   importedAt: string;
 }
 
@@ -148,6 +153,7 @@ export interface StrategyDefinition {
   name: string;
   category: string;
   timeframes: string[];
+  minDatasetTimeframe?: BaseTimeframe;
   exitSummary: string;
   rulesSummary: string[];
   params: StrategyParamSchema[];
@@ -209,6 +215,10 @@ export interface TitanBacktestResultPayload {
   criteriaPassedCount?: number;
   equitySummary?: Array<{ time: number; equity: number; drawdownPct: number }>;
   dataHash: string;
+  dataSource?: string;
+  engineVersion?: string;
+  hasEstimatedFunding?: boolean;
+  estimatedFundingPoints?: number;
   completedAt: string;
 }
 
@@ -328,6 +338,7 @@ export interface WalkForwardWindow {
   testExpectancyR: number;
   testNetUsdt: number;
   positive: boolean;
+  noSelection?: boolean;
 }
 
 export interface StabilityCell {
@@ -414,27 +425,38 @@ export interface BacktestMetrics {
   buyHoldMaxDrawdownPct: number;
   randomPercentile: number;
   randomMedianNetUsdt: number;
+  randomMedianExpectancyR?: number;
   neighborStabilityPositive: boolean;
   finalTestExpectancyR: number | null;
   finalTestTrades: number;
+}
+
+export interface NeighborGridSummary {
+  expectedCells: number;
+  evaluatedCells: number;
+  atBoundary: boolean;
 }
 
 export interface BacktestRun {
   id: string;
   attemptNumber: number;
   createdAt: string;
+  engineVersion?: string;
+  dataSource?: DataQualityReport['source'];
   config: BacktestRequestConfig;
   dataHash: string;
   verdict: VerdictStatus;
   verdictReason: string;
   criteria: CriterionEvaluation[];
   metrics: BacktestMetrics;
+  inSampleMetrics?: BacktestMetrics;
   slippageScenarios: SlippageScenario[];
   trades: TradeRecord[];
   equityCurve: EquityPoint[];
   rejections: RejectionRecord[];
   walkForwardWindows: WalkForwardWindow[];
   neighborHeatmap?: StabilityCell[];
+  neighborGridSummary?: NeighborGridSummary;
   hmmComparison?: HmmComparisonSummary;
   hmmTimeline: HmmTimelinePoint[];
   breakdowns: {
@@ -444,6 +466,11 @@ export interface BacktestRun {
     byExitReason: BreakdownBucket[];
     byRegime: BreakdownBucket[];
   };
+  syntheticData?: boolean;
+  estimatedFundingInPeriod?: number;
+  estimatedFundingInOos?: number;
+  windowShiftWarning?: string;
+  finalTestContaminated?: boolean;
   durationMs: number;
 }
 

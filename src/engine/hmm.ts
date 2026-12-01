@@ -322,6 +322,8 @@ export interface HmmRunResult {
   indistinguishableStatesWarning: boolean;
 }
 
+export const HMM_MIN_WARMUP_HOURS = 240;
+
 /**
  * Strictly causal rolling forward HMM filter:
  * - Trains on rolling 180-day window (4320 1h bars, or min 240 bars when history starts),
@@ -335,7 +337,7 @@ export function runCausalHmmFilter(candles1h: Candle[], seed = 42): HmmRunResult
 
   const TRAIN_WINDOW = 180 * 24; // 4320 hours
   const RETRAIN_STEP = 30 * 24; // 720 hours
-  const MIN_WARMUP = 240; // Fixed warmup independent of future series length
+  const MIN_WARMUP = HMM_MIN_WARMUP_HOURS; // Fixed warmup independent of future series length
 
   let currentModel: TrainedGaussianHmm | null = null;
   let nextRetrainBar = MIN_WARMUP;

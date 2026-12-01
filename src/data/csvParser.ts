@@ -6,6 +6,12 @@ import type {
   DatasetRecord,
   FundingPoint,
 } from '../types/nautilab';
+import {
+  buildAuditQualityReport,
+  computeDatasetSha256,
+  fillMissingFundingSlots,
+  timeframeToSeconds,
+} from './dataIntegrity';
 import { getInstrumentSpec } from './markets';
 
 export async function computeSha256Hex(text: string): Promise<string> {
@@ -14,15 +20,10 @@ export async function computeSha256Hex(text: string): Promise<string> {
     const digest = await crypto.subtle.digest('SHA-256', encoded);
     return Array.from(new Uint8Array(digest))
       .map((b) => b.toString(16).padStart(2, '0'))
-      .join('')
-      .slice(0, 16);
+      .join('');
   }
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0).toString(16).padStart(8, '0');
+  const { sha256HexSync } = await import('./dataIntegrity');
+  return sha256HexSync(text);
 }
 
 function parseTimestampSec(raw: string): number | null {
@@ -45,8 +46,9 @@ export function inferTimeframe(candles: Candle[]): BaseTimeframe {
     const d = candles[i].time - candles[i - 1].time;
     if (d > 0) diffs.push(d);
   }
+  if (diffs.length === 0) return '15m';
   diffs.sort((a, b) => a - b);
-  const med = diffs[Math.floor(diffs.length / 2)] || 900;
+  const med = diffs[Math.floor(diffs.length / 2)];
   if (med <= 120) return '1m';
   if (med <= 1800) return '15m';
   if (med <= 7200) return '1h';
@@ -60,62 +62,25 @@ export function auditDataQuality(
   source: DataQualityReport['source'],
   sha256: string,
   duplicatesRemoved = 0,
-  incoherentBars = 0
+  incoherentBars = 0,
+  opts?: {
+    syntheticOrContaminated?: boolean;
+    timestampConvention?: 'close_v2';
+    importedTimestampType?: 'open' | 'close';
+  }
 ): DataQualityReport {
-  const tfSec = timeframe === '1m' ? 60 : timeframe === '15m' ? 900 : timeframe === '1h' ? 3600 : 14400;
-  let gaps = 0;
-  for (let i = 1; i < candles.length; i++) {
-    const delta = candles[i].time - candles[i - 1].time;
-    if (delta > tfSec * 1.5) {
-      gaps += Math.max(1, Math.round(delta / tfSec) - 1);
-    }
-  }
-
-  let missingFundingIntervals = 0;
-  if (candles.length >= 2) {
-    const start = candles[0].time;
-    const end = candles[candles.length - 1].time;
-    const expectedSlots = Math.max(1, Math.floor((end - start) / 28800));
-    if (funding.length === 0) {
-      missingFundingIntervals = expectedSlots;
-    } else {
-      const firstF = funding[0].time;
-      const lastF = funding[funding.length - 1].time;
-      if (firstF > start + 28800 * 2) {
-        missingFundingIntervals += Math.floor((firstF - start) / 28800);
-      }
-      if (lastF < end - 28800 * 2) {
-        missingFundingIntervals += Math.floor((end - lastF) / 28800);
-      }
-      for (let i = 1; i < funding.length; i++) {
-        const d = funding[i].time - funding[i - 1].time;
-        if (d > 28800 * 1.5) {
-          missingFundingIntervals += Math.floor(d / 28800) - 1;
-        }
-      }
-    }
-  }
-
-  const fundingBlocked = missingFundingIntervals > 3 || funding.length === 0;
-  const blockReason = fundingBlocked
-    ? funding.length === 0
-      ? 'Faltan datos de funding histórico en el periodo (nunca se rellena con ceros).'
-      : `Faltan ${missingFundingIntervals} liquidaciones de funding (8h) en el periodo seleccionado.`
-    : undefined;
-
-  return {
-    totalBars: candles.length,
-    gaps,
+  return buildAuditQualityReport({
+    candles,
+    funding,
+    timeframe,
+    source,
+    sha256,
     duplicatesRemoved,
     incoherentBars,
-    fundingPoints: funding.length,
-    missingFundingIntervals,
-    fundingBlocked,
-    blockReason,
-    sha256,
-    source,
-    importedAt: new Date().toISOString(),
-  };
+    syntheticOrContaminated: opts?.syntheticOrContaminated ?? source === 'Archivo Local Semilla',
+    timestampConvention: opts?.timestampConvention ?? 'close_v2',
+    importedTimestampType: opts?.importedTimestampType,
+  });
 }
 
 export function parseFundingCsv(content: string, filterInstrument?: string): FundingPoint[] {
@@ -126,11 +91,12 @@ export function parseFundingCsv(content: string, filterInstrument?: string): Fun
   const idxInst = headers.findIndex((h) => h.includes('instrument') || h === 'instid' || h === 'symbol');
   const idxTime = headers.findIndex((h) => h.includes('time') || h.includes('ts') || h.includes('date'));
   const idxRate = headers.findIndex((h) => h.includes('rate') || h.includes('funding'));
+  const idxEst = headers.findIndex((h) => h === 'estimated' || h === 'estimado');
   if (idxTime === -1 || idxRate === -1) {
     throw new Error('El CSV de funding necesita columnas `funding_time` y `funding_rate`.');
   }
   const targetInst = filterInstrument?.trim().toUpperCase();
-  const map = new Map<number, number>();
+  const map = new Map<number, FundingPoint>();
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split(sep).map((c) => c.trim().replace(/['"]/g, ''));
     if (idxInst !== -1 && targetInst) {
@@ -139,11 +105,15 @@ export function parseFundingCsv(content: string, filterInstrument?: string): Fun
     }
     const t = parseTimestampSec(cols[idxTime] ?? '');
     const r = Number(cols[idxRate]);
-    if (t !== null && Number.isFinite(r)) map.set(t, r);
+    const est =
+      idxEst !== -1
+        ? cols[idxEst] === '1' || cols[idxEst]?.toLowerCase() === 'true'
+        : false;
+    if (t !== null && Number.isFinite(r)) {
+      map.set(t, est ? { time: t, rate: r, estimated: true } : { time: t, rate: r });
+    }
   }
-  return Array.from(map.entries())
-    .map(([time, rate]) => ({ time, rate }))
-    .sort((a, b) => a.time - b.time);
+  return Array.from(map.values()).sort((a, b) => a.time - b.time);
 }
 
 export async function parseHistoricalCsvOrJson(
@@ -151,11 +121,13 @@ export async function parseHistoricalCsvOrJson(
   content: string,
   marketId: string,
   generateNeutralFundingIfAbsent = false,
-  extraFunding: FundingPoint[] = []
+  extraFunding: FundingPoint[] = [],
+  timestampType: 'open' | 'close' = 'open',
+  explicitEstimatedFundingIntervalSec?: number
 ): Promise<DatasetRecord> {
   const trimmed = content.trim();
   const rawCandles: Candle[] = [];
-  const rawFunding: FundingPoint[] = [...extraFunding];
+  const rawFunding: FundingPoint[] = extraFunding.map((f) => ({ ...f }));
 
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     const parsed = JSON.parse(trimmed);
@@ -164,7 +136,11 @@ export async function parseHistoricalCsvOrJson(
       for (const fp of parsed.funding) {
         const ft = parseTimestampSec(String(fp.time ?? fp.fundingTime ?? ''));
         const fr = Number(fp.rate ?? fp.fundingRate);
-        if (ft !== null && Number.isFinite(fr)) rawFunding.push({ time: ft, rate: fr });
+        if (ft !== null && Number.isFinite(fr)) {
+          rawFunding.push(
+            fp.estimated ? { time: ft, rate: fr, estimated: true } : { time: ft, rate: fr }
+          );
+        }
       }
     }
     for (const row of arr) {
@@ -268,26 +244,30 @@ export async function parseHistoricalCsvOrJson(
     byTime.set(c.time, c);
   }
 
-  const candles = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
-  if (candles.length === 0) {
+  const sortedParsedCandles = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+  if (sortedParsedCandles.length === 0) {
     throw new Error('No se encontraron velas OHLCV válidas en el archivo.');
   }
 
-  const fundingMap = new Map<number, number>();
-  for (const f of rawFunding) fundingMap.set(f.time, f.rate);
-  if (fundingMap.size === 0 && generateNeutralFundingIfAbsent) {
-    const startSlot = Math.ceil(candles[0].time / 28800) * 28800;
-    const endSlot = candles[candles.length - 1].time;
-    for (let ts = startSlot; ts <= endSlot; ts += 28800) {
-      fundingMap.set(ts, 0.0001);
+  const timeframe = inferTimeframe(sortedParsedCandles);
+  const candles = normalizeImportedCandleTimestamps(sortedParsedCandles, timeframe, timestampType);
+
+  const fundingMap = new Map<number, FundingPoint>();
+  for (const f of rawFunding) {
+    const prev = fundingMap.get(f.time);
+    // Prefer real (non-estimated) point over estimated point if same timestamp appears twice
+    if (!prev || prev.estimated) {
+      fundingMap.set(f.time, f.estimated ? { time: f.time, rate: f.rate, estimated: true } : { time: f.time, rate: f.rate });
     }
   }
-  const funding = Array.from(fundingMap.entries())
-    .map(([time, rate]) => ({ time, rate }))
-    .sort((a, b) => a.time - b.time);
 
-  const timeframe = inferTimeframe(candles);
-  const sha = await computeSha256Hex(`${marketId}:${candles.length}:${candles[0].time}:${candles[candles.length - 1].time}`);
+  let funding = Array.from(fundingMap.values()).sort((a, b) => a.time - b.time);
+  if (funding.length === 0 && generateNeutralFundingIfAbsent) {
+    const filled = fillMissingFundingSlots(candles, [], explicitEstimatedFundingIntervalSec);
+    funding = filled.funding;
+  }
+
+  const sha = await computeDatasetSha256(candles, funding);
   const quality = auditDataQuality(
     candles,
     funding,
@@ -295,7 +275,12 @@ export async function parseHistoricalCsvOrJson(
     'CSV/JSON Importado',
     sha,
     duplicatesRemoved,
-    incoherentBars
+    incoherentBars,
+    {
+      syntheticOrContaminated: false,
+      timestampConvention: 'close_v2',
+      importedTimestampType: timestampType,
+    }
   );
 
   return {
@@ -314,12 +299,27 @@ export async function parseHistoricalCsvOrJson(
 }
 
 /**
+ * Normalizes imported candle timestamps to internal UTC close timestamp convention.
+ */
+export function normalizeImportedCandleTimestamps(
+  sortedCandles: Candle[],
+  timeframe: BaseTimeframe,
+  timestampType: 'open' | 'close' = 'open'
+): Candle[] {
+  if (timestampType === 'close') return sortedCandles;
+  const tfSec = timeframeToSeconds(timeframe);
+  return sortedCandles.map((c) => ({ ...c, time: c.time + tfSec }));
+}
+
+/**
  * Supports .csv, .json, .gz, and .zip (including OKX/Binance ZIPs containing candle CSV + funding CSV).
  */
 export async function parseHistoricalFile(
   file: File,
   marketId: string,
-  generateNeutralFundingIfAbsent = false
+  generateNeutralFundingIfAbsent = false,
+  timestampType: 'open' | 'close' = 'open',
+  explicitEstimatedFundingIntervalSec?: number
 ): Promise<DatasetRecord> {
   const lower = file.name.toLowerCase();
 
@@ -329,7 +329,15 @@ export async function parseHistoricalFile(
     }
     const stream = file.stream().pipeThrough(new DecompressionStream('gzip'));
     const text = await new Response(stream).text();
-    return parseHistoricalCsvOrJson(file.name, text, marketId, generateNeutralFundingIfAbsent);
+    return parseHistoricalCsvOrJson(
+      file.name,
+      text,
+      marketId,
+      generateNeutralFundingIfAbsent,
+      [],
+      timestampType,
+      explicitEstimatedFundingIntervalSec
+    );
   }
 
   if (lower.endsWith('.zip')) {
@@ -361,7 +369,6 @@ export async function parseHistoricalFile(
       throw new Error('El archivo ZIP solo contiene funding o no tiene columnas OHLCV.');
     }
 
-    // If multiple candle CSVs inside ZIP, merge lines keeping first header
     let mergedContent = candleChunks[0];
     if (candleChunks.length > 1 && !candleChunks[0].trim().startsWith('{') && !candleChunks[0].trim().startsWith('[')) {
       const baseLines = candleChunks[0].trim().split(/\r?\n/);
@@ -377,10 +384,20 @@ export async function parseHistoricalFile(
       mergedContent,
       marketId,
       generateNeutralFundingIfAbsent,
-      fundingPoints
+      fundingPoints,
+      timestampType,
+      explicitEstimatedFundingIntervalSec
     );
   }
 
   const text = await file.text();
-  return parseHistoricalCsvOrJson(file.name, text, marketId, generateNeutralFundingIfAbsent);
+  return parseHistoricalCsvOrJson(
+    file.name,
+    text,
+    marketId,
+    generateNeutralFundingIfAbsent,
+    [],
+    timestampType,
+    explicitEstimatedFundingIntervalSec
+  );
 }

@@ -1,3 +1,5 @@
+import { isSyntheticOrContaminatedRun } from '../data/dataIntegrity';
+import { CURRENT_ENGINE_VERSION, isLegacyEngineRun } from '../engine/backtestEngine';
 import { buildCustomStrategyMeta } from '../engine/customStrategyEngine';
 import type {
   BacktestRun,
@@ -286,11 +288,21 @@ function downsampleEquity(
   return out;
 }
 
-export async function publishBacktestResultToTitan(
+export function buildTitanBacktestPayload(
   run: BacktestRun,
   strategyName: string,
-  timeframe: string
-): Promise<TitanBacktestResultPayload | null> {
+  timeframe: string,
+  dataSource?: string
+): TitanBacktestResultPayload | null {
+  const resolvedSource = dataSource ?? run.dataSource;
+  if (
+    isLegacyEngineRun(run) ||
+    isSyntheticOrContaminatedRun(run) ||
+    resolvedSource === 'Archivo Local Semilla'
+  ) {
+    return null;
+  }
+
   const heatmap = run.neighborHeatmap ?? [];
   const stabilityPositives = heatmap.filter((c) => c.expectancyR > 0).length;
   const stabilityRatio = heatmap.length > 0 ? stabilityPositives / heatmap.length : undefined;
@@ -302,8 +314,20 @@ export async function publishBacktestResultToTitan(
       : undefined;
 
   const passedCount = run.criteria.filter((c) => c.passed).length;
+  const estimatedPoints = run.estimatedFundingInOos ?? run.estimatedFundingInPeriod ?? 0;
+  const hasEstimatedFunding = estimatedPoints > 0;
 
-  const payload: TitanBacktestResultPayload = {
+  let verdict = run.verdict;
+  let verdictReason = run.verdictReason;
+  if (verdict === 'Candidata a demo' && run.finalTestContaminated) {
+    verdict = 'Descartada';
+    verdictReason = 'Prueba final contaminada: bloqueada para Titán.';
+  } else if (verdict === 'Candidata a demo' && hasEstimatedFunding) {
+    verdict = 'Insuficiente';
+    verdictReason = 'Contiene funding estimado en el periodo evaluado.';
+  }
+
+  return {
     id: `tres_${Date.now()}`,
     proposalId: run.config.titanProposalId ?? run.config.customStrategy?.titanProposalId,
     runId: run.id,
@@ -311,8 +335,8 @@ export async function publishBacktestResultToTitan(
     strategyName,
     market: run.config.market,
     timeframe,
-    verdict: run.verdict,
-    verdictReason: run.verdictReason,
+    verdict,
+    verdictReason,
     expectancyR: Number(run.metrics.expectancyR.toFixed(4)),
     ci95LowerR: Number(run.metrics.ci95LowerR.toFixed(4)),
     profitFactor: Number(run.metrics.profitFactor.toFixed(3)),
@@ -328,8 +352,24 @@ export async function publishBacktestResultToTitan(
     criteriaPassedCount: passedCount,
     equitySummary: downsampleEquity(run.equityCurve, 40),
     dataHash: run.dataHash,
+    dataSource: resolvedSource,
+    engineVersion: run.engineVersion ?? CURRENT_ENGINE_VERSION,
+    hasEstimatedFunding,
+    estimatedFundingPoints: estimatedPoints,
     completedAt: run.createdAt,
   };
+}
+
+export async function publishBacktestResultToTitan(
+  run: BacktestRun,
+  strategyName: string,
+  timeframe: string,
+  dataSource?: string
+): Promise<TitanBacktestResultPayload | null> {
+  const payload = buildTitanBacktestPayload(run, strategyName, timeframe, dataSource);
+  if (!payload) {
+    return null;
+  }
 
   broadcastTitanMessage({
     type: 'NAUTILAB_BACKTEST_COMPLETED',
@@ -340,7 +380,11 @@ export async function publishBacktestResultToTitan(
     const res = await fetch('/api/titan/results', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        syntheticData: run.syntheticData,
+        finalTestContaminated: run.finalTestContaminated,
+      }),
     });
     if (!res.ok) return payload;
     const json = (await res.json()) as { result?: TitanBacktestResultPayload };

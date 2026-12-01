@@ -19,9 +19,8 @@ function gaussianNoise(rng: () => number): number {
 }
 
 /**
- * Generates deterministic, regime-switching 15m OHLCV + 8h funding history
- * calibrated to each OKX perpetual's volatility & listing date so NautiLab works
- * 100% offline out-of-the-box before syncing live OKX data or importing CSVs.
+ * SOLO PARA TESTS: genera históricos sintéticos reproducibles 15m OHLCV + funding.
+ * Nunca debe cargarse como datos reales de mercado en nuevas instalaciones.
  */
 export function buildSeedDataset(marketId: MarketId, months = 21): DatasetRecord {
   const spec = OKX_MARKETS.find((m) => m.instId === marketId) || OKX_MARKETS[0];
@@ -46,7 +45,8 @@ export function buildSeedDataset(marketId: MarketId, months = 21): DatasetRecord
   let regimeVolMult = 1.0;
 
   for (let i = 0; i < totalBars; i++) {
-    const time = alignedStart + i * tfSec;
+    // Formato interno único: hora de cierre UTC (cierre de [alignedStart + i*tfSec, alignedStart + (i+1)*tfSec])
+    const time = alignedStart + (i + 1) * tfSec;
 
     // Switch underlying market regime roughly every ~5–14 days
     if (i % 480 === 0 || rng() < 0.002) {
@@ -108,13 +108,14 @@ export function buildSeedDataset(marketId: MarketId, months = 21): DatasetRecord
     'Archivo Local Semilla',
     `seed_${marketId.toLowerCase().replace(/[^a-z0-9]/g, '')}_${totalBars}`,
     0,
-    0
+    0,
+    { syntheticOrContaminated: true, timestampConvention: 'close_v2' }
   );
 
   return {
     id: `seed_${marketId}`,
     market: marketId,
-    label: `${marketId} · Local Offline (${months}m)`,
+    label: `${marketId} · Sintético test (${months}m)`,
     timeframe: '15m',
     spec: { ...spec },
     candles,

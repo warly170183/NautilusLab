@@ -1,4 +1,5 @@
-import type { Candle } from '../types/nautilab';
+import type { BaseTimeframe, Candle } from '../types/nautilab';
+import { timeframeToSeconds } from '../data/dataIntegrity';
 
 export function computeEMA(values: number[], period: number): (number | null)[] {
   const out: (number | null)[] = new Array(values.length).fill(null);
@@ -496,4 +497,29 @@ export function aggregateTimeframeCausal(baseBars: Candle[], tfSeconds: number):
   }
 
   return { bars, closedIndexAtBase };
+}
+
+/**
+ * Resolves a target timeframe series strictly from `baseBars` whose resolution is `baseTimeframe`.
+ * Never synthesizes a finer timeframe from coarser candles.
+ */
+export function resolveCausalSeriesForTf(
+  baseBars: Candle[],
+  baseTimeframe: BaseTimeframe,
+  targetTfSeconds: number
+): AggregatedSeries {
+  const baseTfSec = timeframeToSeconds(baseTimeframe);
+  if (targetTfSeconds < baseTfSec) {
+    return {
+      bars: [],
+      closedIndexAtBase: new Array(baseBars.length).fill(-1),
+    };
+  }
+  if (targetTfSeconds === baseTfSec) {
+    return {
+      bars: baseBars,
+      closedIndexAtBase: baseBars.map((_, i) => i),
+    };
+  }
+  return aggregateTimeframeCausal(baseBars, targetTfSeconds);
 }

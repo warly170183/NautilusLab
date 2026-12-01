@@ -9,6 +9,8 @@ import { PortabilityView } from './components/views/PortabilityView';
 import { ReportView } from './components/views/ReportView';
 import { StrategiesView } from './components/views/StrategiesView';
 import { STRATEGY_DEFINITIONS } from './engine/strategies';
+import { type PriorRunHoldoutRef } from './engine/backtestEngine';
+import { isSyntheticOrContaminatedRun } from './data/dataIntegrity';
 import { TITAN_PRESET_TEMPLATES, buildCustomStrategyMeta } from './engine/customStrategyEngine';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import {
@@ -393,8 +395,8 @@ export default function App() {
           STRATEGY_DEFINITIONS[msg.run.config.strategy as BuiltInStrategyCode]?.name ??
           msg.run.config.strategy;
         const tf = dataset.timeframe || msg.run.config.customStrategy?.baseTimeframe || '15m';
-        void publishBacktestResultToTitan(msg.run, stratName, tf).then(() =>
-          refreshTitanBridge()
+        void publishBacktestResultToTitan(msg.run, stratName, tf, dataset.quality.source).then(
+          () => refreshTitanBridge()
         );
       } else if (msg.type === 'ERROR') {
         worker.terminate();
@@ -411,11 +413,23 @@ export default function App() {
       setWorkerError(err.message || 'Error en el proceso aislado de backtest.');
     };
 
+    const priorRuns: PriorRunHoldoutRef[] = runs.map((r) => ({
+      id: r.id,
+      strategy: r.config.strategy,
+      market: r.config.market,
+      startDate: r.config.startDate,
+      endDate: r.config.endDate,
+      runMode: r.config.runMode,
+      finalTestExpectancyR: r.metrics.finalTestExpectancyR,
+      syntheticData: isSyntheticOrContaminatedRun(r, datasets),
+    }));
+
     const req: WorkerRequestMessage = {
       type: 'START',
       dataset,
       config,
       attemptNumber,
+      priorRuns,
     };
     worker.postMessage(req);
   };
@@ -617,6 +631,7 @@ export default function App() {
             {activeTab === 'comparador' && (
               <ComparatorView
                 runs={runs}
+                datasets={datasets}
                 dark={dark}
                 onOpenReport={(id) => {
                   setSelectedRunId(id);

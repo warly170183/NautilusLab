@@ -6,6 +6,11 @@ import JSZip from 'jszip';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import zlib from 'zlib';
+import {
+  buildAuditQualityReport,
+  fillMissingFundingSlots,
+  serializeDatasetForHash,
+} from './src/data/dataIntegrity';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,6 +35,7 @@ interface ServerCandle {
 interface ServerFundingPoint {
   time: number;
   rate: number;
+  estimated?: boolean;
 }
 
 interface LocalFileMeta {
@@ -199,60 +205,17 @@ function auditQualityServer(
   source: 'OKX API Pública' | 'CSV/JSON Importado' | 'Archivo Local Semilla',
   sha256: string
 ) {
-  const tfSec = timeframe === '1m' ? 60 : timeframe === '15m' ? 900 : timeframe === '1h' ? 3600 : 14400;
-  let gaps = 0;
-  for (let i = 1; i < candles.length; i++) {
-    const delta = candles[i].time - candles[i - 1].time;
-    if (delta > tfSec * 1.5) {
-      gaps += Math.max(1, Math.round(delta / tfSec) - 1);
-    }
-  }
-
-  let missingFundingIntervals = 0;
-  if (candles.length >= 2) {
-    const start = candles[0].time;
-    const end = candles[candles.length - 1].time;
-    const expectedSlots = Math.max(1, Math.floor((end - start) / 28800));
-    if (funding.length === 0) {
-      missingFundingIntervals = expectedSlots;
-    } else {
-      const firstF = funding[0].time;
-      const lastF = funding[funding.length - 1].time;
-      if (firstF > start + 28800 * 2) {
-        missingFundingIntervals += Math.floor((firstF - start) / 28800);
-      }
-      if (lastF < end - 28800 * 2) {
-        missingFundingIntervals += Math.floor((end - lastF) / 28800);
-      }
-      for (let i = 1; i < funding.length; i++) {
-        const d = funding[i].time - funding[i - 1].time;
-        if (d > 28800 * 1.5) {
-          missingFundingIntervals += Math.floor(d / 28800) - 1;
-        }
-      }
-    }
-  }
-
-  const fundingBlocked = missingFundingIntervals > 3 || funding.length === 0;
-  const blockReason = fundingBlocked
-    ? funding.length === 0
-      ? 'Faltan datos de funding histórico en el periodo (nunca se rellena con ceros).'
-      : `Faltan ${missingFundingIntervals} liquidaciones de funding (8h) en el periodo seleccionado.`
-    : undefined;
-
-  return {
-    totalBars: candles.length,
-    gaps,
+  return buildAuditQualityReport({
+    candles,
+    funding,
+    timeframe,
+    source,
+    sha256,
     duplicatesRemoved: 0,
     incoherentBars: 0,
-    fundingPoints: funding.length,
-    missingFundingIntervals,
-    fundingBlocked,
-    blockReason,
-    sha256,
-    source,
-    importedAt: new Date().toISOString(),
-  };
+    syntheticOrContaminated: source === 'Archivo Local Semilla',
+    timestampConvention: 'close_v2',
+  });
 }
 
 function buildMetaFromDataset(
@@ -937,6 +900,34 @@ async function startServer() {
         res.status(400).json({ error: 'Payload de resultado Titan incompleto.' });
         return;
       }
+      const dataSource = typeof body.dataSource === 'string' ? body.dataSource : undefined;
+      const engineVersion = typeof body.engineVersion === 'string' ? body.engineVersion : undefined;
+      const estimatedFundingPoints =
+        typeof body.estimatedFundingPoints === 'number' ? body.estimatedFundingPoints : 0;
+      const hasEstimatedFunding = Boolean(body.hasEstimatedFunding) || estimatedFundingPoints > 0;
+
+      if (body.syntheticData === true || dataSource === 'Archivo Local Semilla') {
+        res.status(422).json({
+          error: 'No válido: NautiLab prohíbe publicar resultados sobre datos sintéticos o contaminados hacia Titán.',
+        });
+        return;
+      }
+      if (engineVersion !== '3.0.0') {
+        res.status(422).json({
+          error: 'Motor antiguo o versión ausente: veredicto no válido para publicar hacia Titán.',
+        });
+        return;
+      }
+      if (
+        body.verdict === 'Candidata a demo' &&
+        (body.finalTestContaminated === true || hasEstimatedFunding)
+      ) {
+        res.status(422).json({
+          error: 'Veredicto Candidata a demo rechazado por prueba final contaminada o funding estimado.',
+        });
+        return;
+      }
+
       const entry = {
         id: typeof body.id === 'string' ? body.id : `res_${Date.now()}`,
         proposalId: typeof body.proposalId === 'string' ? body.proposalId : undefined,
@@ -964,6 +955,10 @@ async function startServer() {
           typeof body.criteriaPassedCount === 'number' ? body.criteriaPassedCount : undefined,
         equitySummary: Array.isArray(body.equitySummary) ? body.equitySummary.slice(0, 60) : undefined,
         dataHash: String(body.dataHash || ''),
+        dataSource,
+        engineVersion,
+        hasEstimatedFunding,
+        estimatedFundingPoints,
         completedAt: typeof body.completedAt === 'string' ? body.completedAt : new Date().toISOString(),
       };
       const results = readTitanJsonList<Record<string, unknown>>('titan-results.json').filter(
@@ -1104,7 +1099,7 @@ async function startServer() {
     try {
       const host = sanitizeOkxHost(req.query.domain);
       const instId = normalizeOkxSwapInstId(req.query.instId);
-      const rawBar = typeof req.query.bar === 'string' ? req.query.bar.trim() : '1H';
+      const rawBar = typeof req.query.bar === 'string' ? req.query.bar.trim() : '15m';
       const okxBar =
         rawBar === '15m' ? '15m' : rawBar === '4h' || rawBar === '4H' ? '4H' : '1H';
       const nautilabTf: '15m' | '1h' | '4h' =
@@ -1326,7 +1321,7 @@ async function startServer() {
             const csvText = await entry.async('string');
             const pts = parseFundingCsvServer(csvText, instId);
             for (const p of pts) {
-              if (p.time >= candles[0].time - 28800 && p.time <= candles[candles.length - 1].time + 28800) {
+              if (p.time >= candles[0].time - 86400 && p.time <= candles[candles.length - 1].time + 86400) {
                 fundingMap.set(p.time, p.rate);
               }
             }
@@ -1352,32 +1347,22 @@ async function startServer() {
         return;
       }
 
-      let backfilledFundingPoints = 0;
-      if (fillMissingFunding) {
-        const startSlot = Math.ceil(candles[0].time / 28800) * 28800;
-        const endSlot = candles[candles.length - 1].time;
-        const existingTimes = Array.from(fundingMap.keys()).sort((a, b) => a - b);
-        let ptr = 0;
-        for (let slot = startSlot; slot <= endSlot; slot += 28800) {
-          while (ptr < existingTimes.length && existingTimes[ptr] < slot - 14400) ptr++;
-          const hasMatch =
-            ptr < existingTimes.length && Math.abs(existingTimes[ptr] - slot) <= 14400;
-          if (!hasMatch) {
-            fundingMap.set(slot, 0.0001);
-            backfilledFundingPoints++;
-          }
-        }
-      }
-
-      const funding = Array.from(fundingMap.entries())
+      const rawFunding: ServerFundingPoint[] = Array.from(fundingMap.entries())
         .map(([time, rate]) => ({ time, rate }))
         .sort((a, b) => a.time - b.time);
 
+      let funding: ServerFundingPoint[] = rawFunding;
+      let backfilledFundingPoints = 0;
+      if (fillMissingFunding) {
+        const filled = fillMissingFundingSlots(candles, rawFunding);
+        funding = filled.funding;
+        backfilledFundingPoints = filled.addedCount;
+      }
+
       const sha256 = crypto
         .createHash('sha256')
-        .update(`${instId}:${candles.length}:${candles[0].time}:${candles[candles.length - 1].time}`)
-        .digest('hex')
-        .slice(0, 16);
+        .update(serializeDatasetForHash(candles, funding), 'utf8')
+        .digest('hex');
 
       const quality = auditQualityServer(candles, funding, nautilabTf, 'OKX API Pública', sha256);
 

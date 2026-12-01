@@ -15,10 +15,15 @@ import {
 } from 'lucide-react';
 import {
   auditDataQuality,
-  computeSha256Hex,
   parseFundingCsv,
   parseHistoricalFile,
 } from '../../data/csvParser';
+import {
+  computeDatasetSha256,
+  fillMissingFundingSlots,
+  isLegacyOpenTimestampImport,
+  isSyntheticOrContaminatedDataset,
+} from '../../data/dataIntegrity';
 import { OKX_MARKETS } from '../../data/markets';
 import {
   deleteLocalSavedFile,
@@ -38,7 +43,6 @@ import type {
   DatasetRecord,
   InstrumentSpec,
   IntegrityTestResult,
-  MarketId,
 } from '../../types/nautilab';
 import { RealtimeIndicatorSimulator } from '../charts/RealtimeIndicatorSimulator';
 
@@ -72,10 +76,13 @@ export function DataView({
   const fiveYearAbortRef = useRef<AbortController | null>(null);
 
   const [importMarket, setImportMarket] = useState<string>('BTC-USDT-SWAP');
+  const [importTimestampType, setImportTimestampType] = useState<'open' | 'close'>('open');
   const [attachNeutralFunding, setAttachNeutralFunding] = useState<boolean>(false);
+  const [neutralFundingIntervalSec, setNeutralFundingIntervalSec] = useState<number>(28800);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [fundingTargetId, setFundingTargetId] = useState<string | null>(null);
   const [previewDatasetId, setPreviewDatasetId] = useState<string>(
     datasets[0]?.id ?? ''
@@ -88,8 +95,8 @@ export function DataView({
   const [fiveYearMarket, setFiveYearMarket] = useState<string>(
     datasets[0]?.market ?? 'BTC-USDT-SWAP'
   );
-  const [fiveYearBar, setFiveYearBar] = useState<'1H' | '4H' | '15m'>('1H');
-  const [fillMissingFunding5y, setFillMissingFunding5y] = useState<boolean>(true);
+  const [fiveYearBar, setFiveYearBar] = useState<'15m' | '1H' | '4H'>('15m');
+  const [fillMissingFunding5y, setFillMissingFunding5y] = useState<boolean>(false);
   const [downloading5y, setDownloading5y] = useState<boolean>(false);
   const [progress5y, setProgress5y] = useState<FiveYearProgress | null>(null);
   const [localFiles, setLocalFiles] = useState<LocalSavedFileInfo[]>([]);
@@ -171,7 +178,7 @@ export function DataView({
         summary.backfilledFundingPoints > 0
           ? ` (${summary.backfilledFundingPoints.toLocaleString('es-ES')} tramos anteriores a archivo ZIP completados con 0,01%)`
           : summary.fundingBlocked
-          ? ` (auditoría: faltan ${summary.missingFundingIntervals} intervalos 8h sin ZIP oficial)`
+          ? ` (auditoría: faltan ${summary.missingFundingIntervals} intervalos de funding sin ZIP oficial)`
           : '';
 
       setStatusMsg(
@@ -253,12 +260,14 @@ export function DataView({
       const ds = await parseHistoricalFile(
         file,
         importMarket,
-        attachNeutralFunding
+        attachNeutralFunding,
+        importTimestampType,
+        attachNeutralFunding ? neutralFundingIntervalSec : undefined
       );
       await onSaveDataset(ds);
       setPreviewDatasetId(ds.id);
       setStatusMsg(
-        `Importado ${ds.label}: ${ds.candles.length.toLocaleString('es-ES')} velas (${ds.timeframe}).`
+        `Importado ${ds.label}: ${ds.candles.length.toLocaleString('es-ES')} velas (${ds.timeframe}, marca de cierre UTC).`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Error al importar archivo.');
@@ -268,31 +277,18 @@ export function DataView({
 
   const handleFillDatasetMissingFunding = async (target: DatasetRecord) => {
     if (target.candles.length < 2) return;
+    if (isSyntheticOrContaminatedDataset(target)) {
+      setErrorMsg('No se puede modificar funding sobre un conjunto sintético o contaminado.');
+      return;
+    }
     setErrorMsg(null);
     try {
-      const fMap = new Map<number, number>();
-      for (const f of target.funding) fMap.set(f.time, f.rate);
-      const startSlot = Math.ceil(target.candles[0].time / 28800) * 28800;
-      const endSlot = target.candles[target.candles.length - 1].time;
-      const existingTimes = Array.from(fMap.keys()).sort((a, b) => a - b);
-      let ptr = 0;
-      let added = 0;
-      for (let slot = startSlot; slot <= endSlot; slot += 28800) {
-        while (ptr < existingTimes.length && existingTimes[ptr] < slot - 14400) ptr++;
-        const hasMatch =
-          ptr < existingTimes.length && Math.abs(existingTimes[ptr] - slot) <= 14400;
-        if (!hasMatch) {
-          fMap.set(slot, 0.0001);
-          added++;
-        }
-      }
-      const merged = Array.from(fMap.entries())
-        .map(([time, rate]) => ({ time, rate }))
-        .sort((a, b) => a.time - b.time);
-
-      const sha = await computeSha256Hex(
-        `${target.market}:${target.candles.length}:${merged.length}`
+      const { funding: merged, addedCount } = fillMissingFundingSlots(
+        target.candles,
+        target.funding
       );
+
+      const sha = await computeDatasetSha256(target.candles, merged);
       const quality = auditDataQuality(
         target.candles,
         merged,
@@ -300,7 +296,12 @@ export function DataView({
         target.quality.source,
         sha,
         target.quality.duplicatesRemoved,
-        target.quality.incoherentBars
+        target.quality.incoherentBars,
+        {
+          syntheticOrContaminated: false,
+          timestampConvention: target.quality.timestampConvention,
+          importedTimestampType: target.quality.importedTimestampType,
+        }
       );
 
       const updated: DatasetRecord = {
@@ -311,9 +312,9 @@ export function DataView({
       };
       await onSaveDataset(updated);
       setStatusMsg(
-        `Funding completado en ${target.market}: +${added.toLocaleString(
+        `Funding completado en ${target.market}: +${addedCount.toLocaleString(
           'es-ES'
-        )} tramos 8h (0,01%) · ${merged.length.toLocaleString('es-ES')} liquidaciones totales.`
+        )} tramos marcados como estimados (0,01%) · ${merged.length.toLocaleString('es-ES')} liquidaciones totales (${quality.estimatedFundingPoints ?? 0} estimadas).`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo completar el funding.');
@@ -328,16 +329,17 @@ export function DataView({
     try {
       const text = await file.text();
       const pts = parseFundingCsv(text, target.market);
-      const map = new Map<number, number>();
-      for (const f of target.funding) map.set(f.time, f.rate);
-      for (const f of pts) map.set(f.time, f.rate);
-      const merged = Array.from(map.entries())
-        .map(([time, rate]) => ({ time, rate }))
-        .sort((a, b) => a.time - b.time);
+      const map = new Map<number, typeof target.funding[number]>();
+      for (const f of target.funding) {
+        map.set(f.time, f.estimated ? { time: f.time, rate: f.rate, estimated: true } : { time: f.time, rate: f.rate });
+      }
+      for (const f of pts) {
+        // Real CSV funding overrides any estimated point at the same timestamp
+        map.set(f.time, f.estimated ? { time: f.time, rate: f.rate, estimated: true } : { time: f.time, rate: f.rate });
+      }
+      const merged = Array.from(map.values()).sort((a, b) => a.time - b.time);
 
-      const sha = await computeSha256Hex(
-        `${target.market}:${target.candles.length}:${merged.length}`
-      );
+      const sha = await computeDatasetSha256(target.candles, merged);
       const quality = auditDataQuality(
         target.candles,
         merged,
@@ -345,7 +347,12 @@ export function DataView({
         target.quality.source,
         sha,
         target.quality.duplicatesRemoved,
-        target.quality.incoherentBars
+        target.quality.incoherentBars,
+        {
+          syntheticOrContaminated: isSyntheticOrContaminatedDataset(target),
+          timestampConvention: target.quality.timestampConvention,
+          importedTimestampType: target.quality.importedTimestampType,
+        }
       );
 
       const updated: DatasetRecord = {
@@ -363,18 +370,17 @@ export function DataView({
     }
   };
 
-  const handleSyncOkx = async (market: MarketId | string) => {
+  const handleSyncOkx = async (target: DatasetRecord) => {
     setErrorMsg(null);
-    setSyncingId(market);
+    setSyncingId(target.id);
     try {
-      const existing = datasets.find((d) => d.market === market);
-      const updated = await syncMarketFromOkx(existing, market, settings.okxDomain, (msg) =>
+      const updated = await syncMarketFromOkx(target, settings.okxDomain, (msg) =>
         setStatusMsg(msg)
       );
       await onSaveDataset(updated);
       setPreviewDatasetId(updated.id);
       setStatusMsg(
-        `Sincronización OKX completada para ${market}: ${updated.candles.length.toLocaleString('es-ES')} velas cerradas.`
+        `Sincronización OKX completada para ${updated.market} (${updated.timeframe}): ${updated.candles.length.toLocaleString('es-ES')} velas cerradas.`
       );
     } catch (err) {
       setErrorMsg(
@@ -465,6 +471,19 @@ export function DataView({
               ))}
             </select>
 
+            <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+              <label htmlFor="import-ts-type">La marca de tiempo es:</label>
+              <select
+                id="import-ts-type"
+                value={importTimestampType}
+                onChange={(e) => setImportTimestampType(e.target.value as 'open' | 'close')}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+              >
+                <option value="open">Apertura (por defecto)</option>
+                <option value="close">Cierre UTC</option>
+              </select>
+            </div>
+
             <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               <input
                 type="checkbox"
@@ -472,8 +491,21 @@ export function DataView({
                 onChange={(e) => setAttachNeutralFunding(e.target.checked)}
                 className="rounded border-slate-300 accent-teal-700"
               />
-              <span>Incluir funding base (0.01%) si el CSV no trae columna</span>
+              <span>Incluir funding estimado (0.01%) si el CSV no trae columna</span>
             </label>
+            {attachNeutralFunding && (
+              <select
+                aria-label="Cadencia del funding estimado"
+                value={neutralFundingIntervalSec}
+                onChange={(e) => setNeutralFundingIntervalSec(Number(e.target.value))}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs font-mono text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+              >
+                <option value={28800}>Cada 8h</option>
+                <option value={14400}>Cada 4h</option>
+                <option value={7200}>Cada 2h</option>
+                <option value={3600}>Cada 1h</option>
+              </select>
+            )}
 
             <input
               ref={fileInputRef}
@@ -562,12 +594,12 @@ export function DataView({
               aria-label="Temporalidad histórica"
               disabled={downloading5y}
               value={fiveYearBar}
-              onChange={(e) => setFiveYearBar(e.target.value as '1H' | '4H' | '15m')}
+              onChange={(e) => setFiveYearBar(e.target.value as '15m' | '1H' | '4H')}
               className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
             >
+              <option value="15m">15m · 5 años (~175k velas, recomendado)</option>
               <option value="1H">1H · 5 años (~43.8k velas)</option>
               <option value="4H">4H · 5 años (~10.9k velas)</option>
-              <option value="15m">15m · 5 años (~175k velas)</option>
             </select>
 
             {downloading5y ? (
@@ -602,7 +634,7 @@ export function DataView({
               className="rounded border-slate-300 accent-teal-700"
             />
             <span>
-              Completar con funding base (0,01% / 8h) los tramos sin archivo ZIP oficial de OKX (p.ej. anteriores a 2022-01)
+              Completar como estimados (0,01%) los tramos sin archivo ZIP oficial de OKX (opcional; el conjunto quedará marcado con funding estimado)
             </span>
           </label>
           <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
@@ -643,6 +675,16 @@ export function DataView({
           </span>
         </div>
 
+        {datasets.length === 0 ? (
+          <div className="px-6 py-10 text-center">
+            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Tu catálogo local está vacío
+            </p>
+            <p className="mx-auto mt-1.5 max-w-2xl text-xs text-slate-600 dark:text-slate-400">
+              NautiLab ya no precarga datos sintéticos para evitar falsos veredictos. Elige un par SWAP arriba (p. ej. <span className="font-mono">BTC-USDT-SWAP</span> o <span className="font-mono">ETH-USDT-SWAP</span>) para descargar hasta 5 años reales de OKX Pública, o arrastra tu propio archivo CSV/JSON/ZIP al panel de importación.
+            </p>
+          </div>
+        ) : (
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
@@ -661,21 +703,45 @@ export function DataView({
                 const startStr = new Date(ds.startTime * 1000).toISOString().slice(0, 10);
                 const endStr = new Date(ds.endTime * 1000).toISOString().slice(0, 10);
                 const isSelected = previewDataset?.id === ds.id;
+                const isSynthetic = isSyntheticOrContaminatedDataset(ds);
+                const isLegacyTs = isLegacyOpenTimestampImport(ds);
+                const estCount =
+                  ds.quality.estimatedFundingPoints ??
+                  ds.funding.filter((f) => f.estimated === true).length;
 
                 return (
                   <tr
                     key={ds.id}
                     className={`transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${
-                      isSelected ? 'bg-teal-50/40 dark:bg-teal-950/20' : ''
+                      isSynthetic
+                        ? 'bg-red-50/40 dark:bg-red-950/15'
+                        : isSelected
+                          ? 'bg-teal-50/40 dark:bg-teal-950/20'
+                          : ''
                     }`}
                   >
                     <td className="px-4 py-3">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">
-                        {ds.market}
+                      <div className="flex flex-wrap items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
+                        <span>{ds.market}</span>
+                        {isSynthetic && (
+                          <span className="rounded border border-red-300 bg-red-100 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
+                            SINTÉTICO O CONTAMINADO
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
                         {ds.quality.source} · {ds.timeframe} · ctVal {ds.spec.ctVal}
                       </div>
+                      {isSynthetic && (
+                        <div className="mt-1 text-[11px] font-medium text-red-700 dark:text-red-400">
+                          No válido: datos sintéticos (sin veredicto posible)
+                        </div>
+                      )}
+                      {isLegacyTs && (
+                        <div className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                          Reimportar requerido: importado antes de unificar la marca temporal a cierre UTC.
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono text-slate-700 dark:text-slate-300">
                       <div>{startStr} → {endStr}</div>
@@ -712,14 +778,23 @@ export function DataView({
                             >
                               Adjuntar CSV de funding
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleFillDatasetMissingFunding(ds)}
-                              className="text-[11px] text-slate-600 underline hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100"
-                            >
-                              Completar huecos (0,01%)
-                            </button>
+                            {!isSynthetic && (
+                              <button
+                                type="button"
+                                onClick={() => void handleFillDatasetMissingFunding(ds)}
+                                className="text-[11px] text-slate-600 underline hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100"
+                              >
+                                Completar huecos (0,01% estimado)
+                              </button>
+                            )}
                           </div>
+                        </div>
+                      ) : estCount > 0 ? (
+                        <div className="space-y-0.5">
+                          <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-mono">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            {ds.quality.fundingPoints.toLocaleString('es-ES')} reg. ({estCount.toLocaleString('es-ES')} estimados · NO completo)
+                          </span>
                         </div>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-mono">
@@ -732,60 +807,83 @@ export function DataView({
                       {ds.quality.sha256.slice(0, 10)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewDatasetId(ds.id)}
-                          title="Simular indicadores en tiempo real"
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-                        >
-                          <SlidersHorizontal className="h-3 w-3" />
-                          Simular
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onLaunchBacktestForDataset(ds.id)}
-                          className="rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 dark:bg-teal-700 dark:hover:bg-teal-600 whitespace-nowrap"
-                        >
-                          Probar
-                        </button>
-                        <button
-                          type="button"
-                          disabled={syncingId === ds.market}
-                          onClick={() => void handleSyncOkx(ds.market)}
-                          title="Actualizar desde API pública de OKX"
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                        >
-                          {syncingId === ds.market ? (
-                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Download className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={savingToFileId === ds.id}
-                          onClick={() => void handleSaveDatasetLocalFile(ds)}
-                          title="Guardar copia comprimida en carpeta local-data/"
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                        >
-                          {savingToFileId === ds.id ? (
-                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Save className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                        {!ds.id.startsWith('seed_') && (
+                      {confirmDeleteId === ds.id ? (
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <span className="text-[11px] text-red-700 dark:text-red-400">¿Borrar?</span>
                           <button
                             type="button"
-                            onClick={() => void onDeleteDataset(ds.id)}
-                            title="Eliminar conjunto importado"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              void onDeleteDataset(ds.id);
+                            }}
+                            className="rounded-md bg-red-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-700 whitespace-nowrap"
+                          >
+                            Confirmar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewDatasetId(ds.id)}
+                            title="Simular indicadores en tiempo real"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                          >
+                            <SlidersHorizontal className="h-3 w-3" />
+                            Simular
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSynthetic}
+                            onClick={() => onLaunchBacktestForDataset(ds.id)}
+                            title={isSynthetic ? 'No válido: datos sintéticos' : 'Probar este histórico'}
+                            className="rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-teal-700 dark:hover:bg-teal-600 whitespace-nowrap"
+                          >
+                            Probar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={syncingId === ds.id}
+                            onClick={() => void handleSyncOkx(ds)}
+                            title="Actualizar esta fila desde API pública de OKX"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            {syncingId === ds.id ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingToFileId === ds.id}
+                            onClick={() => void handleSaveDatasetLocalFile(ds)}
+                            title="Guardar copia comprimida en carpeta local-data/"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            {savingToFileId === ds.id ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Save className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(ds.id)}
+                            title={isSynthetic ? 'Borrar conjunto sintético o contaminado' : 'Eliminar conjunto'}
                             className="rounded-md border border-slate-200 p-1 text-red-600 hover:bg-red-50 dark:border-slate-700 dark:hover:bg-red-950/40"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
@@ -793,6 +891,7 @@ export function DataView({
             </tbody>
           </table>
         </div>
+        )}
       </div>
 
       {/* Saved Local Files inside the App (local-data/) */}

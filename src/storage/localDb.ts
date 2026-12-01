@@ -1,5 +1,4 @@
 import JSZip from 'jszip';
-import { buildAllInitialSeedDatasets } from '../data/seedData';
 import type {
   AppSettings,
   BacktestRun,
@@ -98,13 +97,7 @@ export async function loadInitialWorkspace(): Promise<{
   settings: AppSettings;
   customStrategies: CustomStrategyDefinition[];
 }> {
-  let datasets = await txGetAll<DatasetRecord>(STORE_DATASETS);
-  if (datasets.length === 0) {
-    datasets = buildAllInitialSeedDatasets();
-    for (const ds of datasets) {
-      await txPut(STORE_DATASETS, ds);
-    }
-  }
+  const datasets = await txGetAll<DatasetRecord>(STORE_DATASETS);
 
   const runs = (await txGetAll<BacktestRun>(STORE_RUNS)).sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()

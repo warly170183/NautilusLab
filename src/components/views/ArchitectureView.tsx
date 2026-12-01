@@ -47,10 +47,10 @@ const STAGES: StageSpec[] = [
     targetTab: 'datos',
     targetLabel: 'Abrir Datos',
     summary:
-      'Importa archivos locales (.csv, .json, .gz, .zip) o descarga históricos públicos desde OKX sin usar claves de API. Solo acepta velas cerradas (confirm = 1), detecta huecos, elimina duplicados y bloquea cualquier backtest si falta el historial de liquidaciones de funding cada 8 horas.',
+      'Importa archivos locales (.csv, .json, .gz, .zip) o descarga históricos públicos desde OKX sin usar claves de API. Solo acepta velas cerradas (confirm = 1) unificadas a hora de cierre UTC, deduce la cadencia real del funding (8h, 4h u otra), detecta huecos en el periodo elegido y bloquea cualquier backtest sobre datos sintéticos o sin funding real.',
     invariants: [
-      'Bloqueo obligatorio si faltan puntos de funding (nunca rellena con ceros).',
-      'Solo velas cerradas (confirm = 1) y marca temporal UTC ordenada.',
+      'Bloqueo obligatorio si faltan puntos de funding en el periodo elegido (relleno estimado desactivado por defecto).',
+      'Solo velas cerradas (confirm = 1) en hora de cierre UTC ordenada.',
       'Huella criptográfica SHA-256 para vincular cada resultado a su serie exacta.',
     ],
     inputs: 'CSV/JSON/ZIP local · API pública OKX',
@@ -104,33 +104,33 @@ const STAGES: StageSpec[] = [
     targetTab: 'informe',
     targetLabel: 'Ver Informe',
     summary:
-      'Toda señal generada al cierre de la vela t se ejecuta en la apertura de t+1 aplicando deslizamiento (1, 2 o 5 pb). Calcula el tamaño de contrato según el 1% de riesgo con tope estricto de 5x de apalancamiento, descuenta comisiones, cobra o abona el funding cada 8 horas y rechaza entradas con coste > 0,20R.',
+      'Toda señal generada al cierre de la vela t se ejecuta en la apertura de t+1 aplicando deslizamiento (1, 2 o 5 pb). Calcula el tamaño de contrato según el 1% de riesgo con tope estricto de 5x de apalancamiento, descuenta comisiones, liquida el funding real según su intervalo real de mercado y rechaza entradas con coste > 0,20R.',
     invariants: [
       'Regla conservadora: si una vela toca Stop y Objetivo, se liquida como Stop.',
       'Tope fijo de 5x de apalancamiento y filtro de coste de ida y vuelta <= 0,20R.',
-      'Comparativa automática con y sin filtro de régimen HMM en cada ejecución.',
+      'Mismo filtro HMM aplicado en entrenamiento WF, prueba OOS y prueba final de 6 meses.',
     ],
-    inputs: 'Señales causales · Funding 8h · Reglas de coste',
+    inputs: 'Señales causales · Funding real · Reglas de coste',
     outputs: 'TradeRecord[] · EquityPoint[] · RejectionRecord[]',
     x: 630,
   },
   {
     id: 'validation',
     order: '05',
-    title: 'Walk-Forward, meseta 3×3 y veredicto objetivo',
+    title: 'Walk-Forward OOS, meseta 3×3 y veredicto objetivo',
     shortTitle: 'Walk-Forward y veredicto',
     module: 'backtestEngine.ts / integrityTests.ts',
     targetTab: 'comparador',
     targetLabel: 'Abrir Comparador',
     summary:
-      'Evalúa la estrategia en ventanas móviles Walk-Forward (12 meses de ajuste sobre rejilla <= 25 combinaciones con mínimo 50 operaciones y 3 meses de prueba fuera de muestra). Bloquea la prueba final de 6 meses a una sola ejecución por versión, mide la estabilidad 3×3 de parámetros vecinos y emite el veredicto con los 9 criterios.',
+      'Precalcula indicadores y HMM antes de cada ventana con historia previa causal y evalúa exclusivamente fuera de muestra en ventanas Walk-Forward encadenadas (12m ajuste >= 50 ops / 3m prueba) y prueba final de 6m sin fugas ni reevaluaciones. Mide estabilidad 3×3 pre-holdout (todas las vecinas > 0R y > 0 ops) y referencia aleatoria OOS en R.',
     invariants: [
-      'Prueba final de 6 meses bloqueada tras ejecutarse para evitar sobreajuste.',
-      'Referencia aleatoria de 200 simulaciones (requiere percentil >= 95).',
-      'Suite de 5 pruebas de integridad verificables en la pestaña Datos.',
+      'Métricas, deslizamiento y 200x aleatoria calculados solo fuera de muestra (inSampleMetrics es meramente informativo).',
+      'Contaminación detectada si se reevalúa el tramo final de 6 meses aunque cambie la versión.',
+      'Suite de pruebas de integridad verificables en la pestaña Datos.',
     ],
-    inputs: 'Ventanas 12m/3m · Prueba final 6m · 200x aleatoria',
-    outputs: 'Veredicto · Mapa 3×3 · Curvas normalizadas',
+    inputs: 'Ventanas 12m/3m · Prueba final 6m · 200x aleatoria OOS',
+    outputs: 'Veredicto OOS · Mapa 3×3 · Curvas encadenadas',
     x: 810,
   },
 ];
@@ -537,7 +537,7 @@ export function ArchitectureView({ dark, onNavigate }: Props) {
                         : stage.id === 'worker'
                           ? 'Hilo aislado'
                           : stage.id === 'execution'
-                            ? '0,20R · 5x · 8h'
+                            ? '0,20R · 5x · real'
                             : '12m/3m + 6m'}
                   </text>
                 </g>

@@ -1,18 +1,20 @@
 import type {
+  BaseTimeframe,
   BuiltInStrategyCode,
   Candle,
   CustomStrategyDefinition,
   StrategyCode,
   StrategyDefinition,
 } from '../types/nautilab';
+import { timeframeToSeconds } from '../data/dataIntegrity';
 import {
   buildCustomEvalCache,
   evaluateCustomStrategyAtBar,
+  getCustomStrategyMinTimeframe,
   manageCustomOpenPosition,
   type CustomEvalCache,
 } from './customStrategyEngine';
 import {
-  aggregateTimeframeCausal,
   computeADX,
   computeATR,
   computeBollinger,
@@ -23,6 +25,7 @@ import {
   computeSMCPivotsCausal,
   computeStochastic,
   computeSupertrend,
+  resolveCausalSeriesForTf,
 } from './indicators';
 
 export const STRATEGY_DEFINITIONS: Record<BuiltInStrategyCode, StrategyDefinition> = {
@@ -31,12 +34,13 @@ export const STRATEGY_DEFINITIONS: Record<BuiltInStrategyCode, StrategyDefinitio
     name: 'Triple Screen + SMC',
     category: 'Tendencia + SMC',
     timeframes: ['4h', '1h', '15m'],
+    minDatasetTimeframe: '15m',
     exitSummary: 'Stop (barrido - 0,25 ATR), objetivo 2R o 48 velas de 15m',
     rulesSummary: [
       'Marea (4h): histograma MACD(12,26,9) sube vs vela previa y cierre > EMA(26).',
       'Ola (1h): Estocástico %K(14,3,3) < 30 en alguna de las últimas 6 velas.',
       'Barrido (15m): vela perfora último pivote mínimo (2 velas por lado) y cierra encima en últimas 12 velas.',
-      'ChoCH (15m): cierre supera último pivote máximo previo al barrido.',
+      'ChoCH (15m): primer cierre que supera último pivote máximo previo al barrido.',
       'Cortos espejo exacto; salida por stop, 2R o límite de 48 velas de 15m.',
     ],
     params: [
@@ -50,11 +54,12 @@ export const STRATEGY_DEFINITIONS: Record<BuiltInStrategyCode, StrategyDefinitio
     name: 'Cruce de EMAs (Control)',
     category: 'Tendencia (Control)',
     timeframes: ['15m'],
-    exitSummary: 'Stop 1,5 ATR, objetivo 3 ATR o 32 velas',
+    minDatasetTimeframe: '15m',
+    exitSummary: 'Stop 1,5 ATR, objetivo 3 ATR o 32 velas de 15m',
     rulesSummary: [
       'Largo cuando EMA rápida (20) cruza al alza sobre EMA lenta (50) en cierre 15m.',
       'Corto espejo cuando EMA rápida cruza a la baja bajo EMA lenta.',
-      'Stop inicial a 1,5 ATR(14), objetivo a 3,0 ATR(14) o cierre por tiempo a 32 velas.',
+      'Stop inicial a 1,5 ATR(14), objetivo a 3,0 ATR(14) o cierre por tiempo a 32 velas de 15m.',
     ],
     params: [
       { key: 'emaFast', label: 'EMA rápida', min: 10, max: 30, step: 5, defaultValue: 20 },
@@ -67,7 +72,8 @@ export const STRATEGY_DEFINITIONS: Record<BuiltInStrategyCode, StrategyDefinitio
     name: 'Supertrend + filtro diario',
     category: 'Tendencia',
     timeframes: ['4h', '1D'],
-    exitSummary: 'Cambio de Supertrend o stop móvil en su línea',
+    minDatasetTimeframe: '4h',
+    exitSummary: 'Cambio de Supertrend, stop móvil en su línea o 5 días (480×15m)',
     rulesSummary: [
       'Supertrend(10,3) en 4h gira a alcista y último cierre diario cerrado > EMA(50) diaria.',
       'Stop móvil en la línea de Supertrend: nunca retrocede en contra.',
@@ -84,7 +90,8 @@ export const STRATEGY_DEFINITIONS: Record<BuiltInStrategyCode, StrategyDefinitio
     name: 'Ruptura de Keltner',
     category: 'Tendencia',
     timeframes: ['4h', '1D'],
-    exitSummary: 'Cierre bajo EMA(20) 4h o stop 2 ATR',
+    minDatasetTimeframe: '4h',
+    exitSummary: 'Cierre bajo EMA(20) 4h, stop 2 ATR o 5 días (480×15m)',
     rulesSummary: [
       'Cierre 4h > EMA(20) + 2,0 ATR(10) con ADX(14) diario > 20.',
       'Stop inicial a 2,0 ATR(10); salida si un cierre 4h cae bajo EMA(20).',
@@ -101,11 +108,12 @@ export const STRATEGY_DEFINITIONS: Record<BuiltInStrategyCode, StrategyDefinitio
     name: 'Reversión Bollinger + RSI',
     category: 'Reversión a la media',
     timeframes: ['15m', '1h'],
-    exitSummary: 'Banda media vigente, stop 1,5 ATR o 24 velas',
+    minDatasetTimeframe: '15m',
+    exitSummary: 'Banda media vigente, stop 1,5 ATR o 24 velas de 15m',
     rulesSummary: [
       'Vela 15m cierra bajo BB inferior(20,2) con RSI(14) < 30.',
       'Entra largo si una de las 3 velas siguientes cierra dentro de la banda y ADX(14) 1h < 25.',
-      'Objetivo dinámico en banda media vigente; stop 1,5 ATR o límite de 24 velas.',
+      'Objetivo dinámico en banda media vigente; stop 1,5 ATR o límite de 24 velas de 15m.',
     ],
     params: [
       { key: 'rsiExtreme', label: 'Umbral RSI(14)', min: 20, max: 35, step: 5, defaultValue: 30 },
@@ -115,14 +123,55 @@ export const STRATEGY_DEFINITIONS: Record<BuiltInStrategyCode, StrategyDefinitio
   },
 };
 
+export function getStrategyMinTimeframe(
+  strategy: StrategyCode,
+  customStrategy?: CustomStrategyDefinition
+): BaseTimeframe {
+  if (customStrategy) return getCustomStrategyMinTimeframe(customStrategy);
+  return STRATEGY_DEFINITIONS[strategy as BuiltInStrategyCode]?.minDatasetTimeframe ?? '15m';
+}
+
+export function checkTimeframeCompatibility(
+  datasetTimeframe: BaseTimeframe,
+  strategy: StrategyCode,
+  customStrategy: CustomStrategyDefinition | undefined,
+  useHmmFilter: boolean
+): { ok: boolean; minRequiredTf: BaseTimeframe; reason?: string } {
+  const dsSec = timeframeToSeconds(datasetTimeframe);
+  const stratMinTf = getStrategyMinTimeframe(strategy, customStrategy);
+  const stratMinSec = timeframeToSeconds(stratMinTf);
+
+  if (dsSec > stratMinSec) {
+    const label = customStrategy?.code || strategy;
+    const downloadSuggestion = stratMinTf === '15m' ? '15m (recomendado)' : `${stratMinTf} o 15m`;
+    return {
+      ok: false,
+      minRequiredTf: stratMinTf,
+      reason: `La estrategia ${label} necesita datos de ${stratMinTf} o menor, pero el histórico seleccionado está en ${datasetTimeframe}. Ve a Datos y descarga o importa velas en ${downloadSuggestion}.`,
+    };
+  }
+
+  if (useHmmFilter && dsSec > 3600) {
+    return {
+      ok: false,
+      minRequiredTf: stratMinSec < 3600 ? stratMinTf : '1h',
+      reason: `El filtro de régimen HMM necesita datos de 1h o menor (15m o 1h), pero el histórico seleccionado está en ${datasetTimeframe}. Ve a Datos y descarga históricos en 15m o 1h, o desactiva el filtro HMM.`,
+    };
+  }
+
+  return { ok: true, minRequiredTf: stratMinTf };
+}
+
 export interface StrategySignalPlan {
   side: 'long' | 'short';
   stopPrice: number;
   targetPrice: number;
   maxHoldBars: number;
+  maxHoldDurationSec: number;
   label: string;
   limitEntryPrice?: number;
   limitValidBars?: number;
+  limitValidDurationSec?: number;
 }
 
 export interface StrategyPositionManageAction {
@@ -166,7 +215,8 @@ export function buildStrategyContext(
   baseBars: Candle[],
   strategy: StrategyCode,
   params: Record<string, number>,
-  customStrategy?: CustomStrategyDefinition
+  customStrategy?: CustomStrategyDefinition,
+  baseTimeframe: BaseTimeframe = '15m'
 ): PrecomputedStrategyContext {
   if (customStrategy) {
     return {
@@ -195,17 +245,19 @@ export function buildStrategyContext(
       emaDaily: [],
       adxDaily: [],
       customDef: customStrategy,
-      customCache: buildCustomEvalCache(baseBars, customStrategy),
+      customCache: buildCustomEvalCache(baseBars, customStrategy, baseTimeframe),
     };
   }
 
-  const agg15m =
-    baseBars.length >= 2 && baseBars[1].time - baseBars[0].time === 900
-      ? { bars: baseBars, closedIndexAtBase: baseBars.map((_, i) => i) }
-      : aggregateTimeframeCausal(baseBars, 900);
-  const agg1h = aggregateTimeframeCausal(baseBars, 3600);
-  const agg4h = aggregateTimeframeCausal(baseBars, 14400);
-  const agg1d = aggregateTimeframeCausal(baseBars, 86400);
+  const compat = checkTimeframeCompatibility(baseTimeframe, strategy, undefined, false);
+  if (!compat.ok) {
+    throw new Error(compat.reason);
+  }
+
+  const agg15m = resolveCausalSeriesForTf(baseBars, baseTimeframe, 900);
+  const agg1h = resolveCausalSeriesForTf(baseBars, baseTimeframe, 3600);
+  const agg4h = resolveCausalSeriesForTf(baseBars, baseTimeframe, 14400);
+  const agg1d = resolveCausalSeriesForTf(baseBars, baseTimeframe, 86400);
 
   const closes15m = agg15m.bars.map((c) => c.close);
   const closes4h = agg4h.bars.map((c) => c.close);
@@ -285,6 +337,7 @@ export function evaluateStrategySignalAtBar(
         stopPrice: close - stopMult * atr,
         targetPrice: close + 3.0 * atr,
         maxHoldBars: 32,
+        maxHoldDurationSec: 32 * 900,
         label: 'EMA Cruce Alcista',
       };
     }
@@ -294,6 +347,7 @@ export function evaluateStrategySignalAtBar(
         stopPrice: close + stopMult * atr,
         targetPrice: close - 3.0 * atr,
         maxHoldBars: 32,
+        maxHoldDurationSec: 32 * 900,
         label: 'EMA Cruce Bajista',
       };
     }
@@ -316,6 +370,7 @@ export function evaluateStrategySignalAtBar(
         stopPrice: currSt.line,
         targetPrice: close4h + 6 * riskDist,
         maxHoldBars: 480,
+        maxHoldDurationSec: 480 * 900,
         label: 'Supertrend 4h + Filtro 1D',
       };
     }
@@ -326,6 +381,7 @@ export function evaluateStrategySignalAtBar(
         stopPrice: currSt.line,
         targetPrice: close4h - 6 * riskDist,
         maxHoldBars: 480,
+        maxHoldDurationSec: 480 * 900,
         label: 'Supertrend 4h Corto + Filtro 1D',
       };
     }
@@ -362,6 +418,7 @@ export function evaluateStrategySignalAtBar(
         stopPrice: close4h - stopAtr * atr,
         targetPrice: close4h + 8 * atr,
         maxHoldBars: 480,
+        maxHoldDurationSec: 480 * 900,
         label: 'Ruptura Keltner 4h',
       };
     }
@@ -371,6 +428,7 @@ export function evaluateStrategySignalAtBar(
         stopPrice: close4h + stopAtr * atr,
         targetPrice: close4h - 8 * atr,
         maxHoldBars: 480,
+        maxHoldDurationSec: 480 * 900,
         label: 'Ruptura Keltner 4h Corto',
       };
     }
@@ -410,6 +468,7 @@ export function evaluateStrategySignalAtBar(
           stopPrice: close - stopAtr * atr,
           targetPrice: bbCurr.middle,
           maxHoldBars: 24,
+          maxHoldDurationSec: 24 * 900,
           label: 'Reversión Bollinger + RSI',
         };
       }
@@ -433,6 +492,7 @@ export function evaluateStrategySignalAtBar(
           stopPrice: close + stopAtr * atr,
           targetPrice: bbCurr.middle,
           maxHoldBars: 24,
+          maxHoldDurationSec: 24 * 900,
           label: 'Reversión Bollinger Corto + RSI',
         };
       }
@@ -453,6 +513,8 @@ export function evaluateStrategySignalAtBar(
     const stochOversold = params.stochOversold ?? 30;
     const targetR = params.targetR ?? 2.0;
     const maxHoldBars = Math.round(params.maxBars ?? 48);
+    const maxHoldDurationSec = maxHoldBars * 900;
+    const smcCurr = ctx.smc15m[i15];
 
     // 1. Marea 4h bullish
     const tideLong = macdCurr > macdPrev && close4h > ema26;
@@ -467,35 +529,51 @@ export function evaluateStrategySignalAtBar(
         }
       }
       if (waveOk) {
-        // 3. Barrido (15m) in last 12 bars + 4. ChoCH on current close
-        const smcCurr = ctx.smc15m[i15];
-        if (smcCurr.lastPivotHigh && close15m > smcCurr.lastPivotHigh.price && ctx.bars15m[i15 - 1].close <= smcCurr.lastPivotHigh.price) {
-          let sweepLow: number | null = null;
-          for (let look = 1; look <= 12; look++) {
-            const j = i15 - look;
-            const prevSmc = ctx.smc15m[j - 1];
-            const bar = ctx.bars15m[j];
-            if (prevSmc?.lastPivotLow && bar.low < prevSmc.lastPivotLow.price && bar.close > prevSmc.lastPivotLow.price) {
-              sweepLow = sweepLow === null ? bar.low : Math.min(sweepLow, bar.low);
+        // 3. Barrido (15m) in last 12 bars + 4. First close above pre-sweep pivot high (ChoCH)
+        let sweepLow: number | null = null;
+        for (let look = 1; look <= 12; look++) {
+          const j = i15 - look;
+          if (j < 1) break;
+          const prevSmc = ctx.smc15m[j - 1];
+          const sweepBar = ctx.bars15m[j];
+          const refHigh = prevSmc?.lastPivotHigh;
+          if (
+            prevSmc?.lastPivotLow &&
+            refHigh &&
+            sweepBar.low < prevSmc.lastPivotLow.price &&
+            sweepBar.close > prevSmc.lastPivotLow.price &&
+            close15m > refHigh.price
+          ) {
+            let alreadyBroken = false;
+            for (let m = j; m < i15; m++) {
+              if (ctx.bars15m[m].close > refHigh.price) {
+                alreadyBroken = true;
+                break;
+              }
+            }
+            if (!alreadyBroken) {
+              sweepLow = sweepLow === null ? sweepBar.low : Math.min(sweepLow, sweepBar.low);
             }
           }
-          if (sweepLow !== null) {
-            const stopPrice = sweepLow - 0.25 * atr;
-            const risk = close15m - stopPrice;
-            if (risk > 0) {
-              return {
-                side: 'long',
-                stopPrice,
-                targetPrice: close15m + targetR * risk,
-                maxHoldBars,
-                label: 'TSSMC Largo (Marea+Ola+Barrido+ChoCH)',
-                limitEntryPrice:
-                  allowFvgLimitVariant && smcCurr.bullishFvgMid && i15 - smcCurr.bullishFvgMid.createdAt <= 4
-                    ? smcCurr.bullishFvgMid.mid
-                    : undefined,
-                limitValidBars: 8,
-              };
-            }
+        }
+        if (sweepLow !== null) {
+          const stopPrice = sweepLow - 0.25 * atr;
+          const risk = close15m - stopPrice;
+          if (risk > 0) {
+            return {
+              side: 'long',
+              stopPrice,
+              targetPrice: close15m + targetR * risk,
+              maxHoldBars,
+              maxHoldDurationSec,
+              label: 'TSSMC Largo (Marea+Ola+Barrido+ChoCH)',
+              limitEntryPrice:
+                allowFvgLimitVariant && smcCurr.bullishFvgMid && i15 - smcCurr.bullishFvgMid.createdAt <= 4
+                  ? smcCurr.bullishFvgMid.mid
+                  : undefined,
+              limitValidBars: 8,
+              limitValidDurationSec: 8 * 900,
+            };
           }
         }
       }
@@ -513,34 +591,50 @@ export function evaluateStrategySignalAtBar(
         }
       }
       if (waveOk) {
-        const smcCurr = ctx.smc15m[i15];
-        if (smcCurr.lastPivotLow && close15m < smcCurr.lastPivotLow.price && ctx.bars15m[i15 - 1].close >= smcCurr.lastPivotLow.price) {
-          let sweepHigh: number | null = null;
-          for (let look = 1; look <= 12; look++) {
-            const j = i15 - look;
-            const prevSmc = ctx.smc15m[j - 1];
-            const bar = ctx.bars15m[j];
-            if (prevSmc?.lastPivotHigh && bar.high > prevSmc.lastPivotHigh.price && bar.close < prevSmc.lastPivotHigh.price) {
-              sweepHigh = sweepHigh === null ? bar.high : Math.max(sweepHigh, bar.high);
+        let sweepHigh: number | null = null;
+        for (let look = 1; look <= 12; look++) {
+          const j = i15 - look;
+          if (j < 1) break;
+          const prevSmc = ctx.smc15m[j - 1];
+          const sweepBar = ctx.bars15m[j];
+          const refLow = prevSmc?.lastPivotLow;
+          if (
+            prevSmc?.lastPivotHigh &&
+            refLow &&
+            sweepBar.high > prevSmc.lastPivotHigh.price &&
+            sweepBar.close < prevSmc.lastPivotHigh.price &&
+            close15m < refLow.price
+          ) {
+            let alreadyBroken = false;
+            for (let m = j; m < i15; m++) {
+              if (ctx.bars15m[m].close < refLow.price) {
+                alreadyBroken = true;
+                break;
+              }
+            }
+            if (!alreadyBroken) {
+              sweepHigh = sweepHigh === null ? sweepBar.high : Math.max(sweepHigh, sweepBar.high);
             }
           }
-          if (sweepHigh !== null) {
-            const stopPrice = sweepHigh + 0.25 * atr;
-            const risk = stopPrice - close15m;
-            if (risk > 0) {
-              return {
-                side: 'short',
-                stopPrice,
-                targetPrice: close15m - targetR * risk,
-                maxHoldBars,
-                label: 'TSSMC Corto (Marea+Ola+Barrido+ChoCH)',
-                limitEntryPrice:
-                  allowFvgLimitVariant && smcCurr.bearishFvgMid && i15 - smcCurr.bearishFvgMid.createdAt <= 4
-                    ? smcCurr.bearishFvgMid.mid
-                    : undefined,
-                limitValidBars: 8,
-              };
-            }
+        }
+        if (sweepHigh !== null) {
+          const stopPrice = sweepHigh + 0.25 * atr;
+          const risk = stopPrice - close15m;
+          if (risk > 0) {
+            return {
+              side: 'short',
+              stopPrice,
+              targetPrice: close15m - targetR * risk,
+              maxHoldBars,
+              maxHoldDurationSec,
+              label: 'TSSMC Corto (Marea+Ola+Barrido+ChoCH)',
+              limitEntryPrice:
+                allowFvgLimitVariant && smcCurr.bearishFvgMid && i15 - smcCurr.bearishFvgMid.createdAt <= 4
+                  ? smcCurr.bearishFvgMid.mid
+                  : undefined,
+              limitValidBars: 8,
+              limitValidDurationSec: 8 * 900,
+            };
           }
         }
       }
