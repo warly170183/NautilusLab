@@ -11,6 +11,7 @@ import {
   fillMissingFundingSlots,
   serializeDatasetForHash,
 } from './src/data/dataIntegrity';
+import { validateTitanResultPayload } from './src/engine/version';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -896,8 +897,9 @@ async function startServer() {
   app.post('/api/titan/results', async (req, res) => {
     try {
       const body = req.body as Record<string, unknown>;
-      if (!body || typeof body.runId !== 'string' || typeof body.verdict !== 'string') {
-        res.status(400).json({ error: 'Payload de resultado Titan incompleto.' });
+      const guardFailure = validateTitanResultPayload(body);
+      if (guardFailure) {
+        res.status(guardFailure.status).json({ error: guardFailure.error });
         return;
       }
       const dataSource = typeof body.dataSource === 'string' ? body.dataSource : undefined;
@@ -905,28 +907,6 @@ async function startServer() {
       const estimatedFundingPoints =
         typeof body.estimatedFundingPoints === 'number' ? body.estimatedFundingPoints : 0;
       const hasEstimatedFunding = Boolean(body.hasEstimatedFunding) || estimatedFundingPoints > 0;
-
-      if (body.syntheticData === true || dataSource === 'Archivo Local Semilla') {
-        res.status(422).json({
-          error: 'No válido: NautiLab prohíbe publicar resultados sobre datos sintéticos o contaminados hacia Titán.',
-        });
-        return;
-      }
-      if (engineVersion !== '3.0.0') {
-        res.status(422).json({
-          error: 'Motor antiguo o versión ausente: veredicto no válido para publicar hacia Titán.',
-        });
-        return;
-      }
-      if (
-        body.verdict === 'Candidata a demo' &&
-        (body.finalTestContaminated === true || hasEstimatedFunding)
-      ) {
-        res.status(422).json({
-          error: 'Veredicto Candidata a demo rechazado por prueba final contaminada o funding estimado.',
-        });
-        return;
-      }
 
       const entry = {
         id: typeof body.id === 'string' ? body.id : `res_${Date.now()}`,

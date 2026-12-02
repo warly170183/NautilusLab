@@ -9,7 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { STRATEGY_DEFINITIONS } from '../../engine/strategies';
-import { isLegacyEngineRun } from '../../engine/backtestEngine';
+import { CURRENT_ENGINE_VERSION, isLegacyEngineRun } from '../../engine/backtestEngine';
 import { isSyntheticOrContaminatedRun } from '../../data/dataIntegrity';
 import type { BacktestRun, BuiltInStrategyCode, DatasetRecord, TradeRecord } from '../../types/nautilab';
 import { EquityDrawdownChart } from '../charts/EquityDrawdownChart';
@@ -89,6 +89,34 @@ export function ReportView({
     STRATEGY_DEFINITIONS[run.config.strategy as BuiltInStrategyCode]?.name ??
     run.config.strategy;
 
+  const wfTotalCount = run.walkForwardWindows.length;
+  const wfNoSelectionCount = run.walkForwardWindows.filter((w) => w.noSelection).length;
+  const wfNoSelectionRatio = wfTotalCount > 0 ? wfNoSelectionCount / wfTotalCount : 0;
+  const showNoSelectionWarning = wfTotalCount > 0 && wfNoSelectionRatio > 0.5;
+  const wfMaxTrainTrades = run.walkForwardWindows.reduce(
+    (mx, w) => Math.max(mx, w.trainTrades),
+    0
+  );
+
+  const vetoStats = (() => {
+    if (run.rejectionSummary) return run.rejectionSummary;
+    let oosHmmVetoes = 0;
+    let oosCostVetoes = 0;
+    let oosOtherVetoes = 0;
+    for (const r of run.rejections) {
+      if (r.reason.startsWith('HMM vetó')) oosHmmVetoes++;
+      else if (r.reason.startsWith('Filtro de coste')) oosCostVetoes++;
+      else oosOtherVetoes++;
+    }
+    return {
+      oosHmmVetoes,
+      oosCostVetoes,
+      oosOtherVetoes,
+      fullRangeHmmVetoes: run.hmmComparison?.withFilter.vetoedSignals ?? 0,
+      fullRangeCostVetoes: 0,
+    };
+  })();
+
   const csvEscape = (v: unknown): string => {
     const s = v === null || v === undefined ? '' : String(v);
     if (s.includes(',') || s.includes('"') || s.includes('\n')) {
@@ -103,10 +131,16 @@ export function ReportView({
     lines.push('SECCION,CLAVE,VALOR,DETALLE');
     const summaryRows: Array<[string, unknown, string]> = [
       ['intento', run.attemptNumber, 'Número de intento'],
-      ['motor_version', run.engineVersion || 'antiguo', isLegacyRun ? 'Motor antiguo: veredicto no válido' : 'Motor v3.0.0'],
+      [
+        'motor_version',
+        run.engineVersion || 'antiguo',
+        isLegacyRun ? 'Motor antiguo: veredicto no válido' : `Motor v${CURRENT_ENGINE_VERSION}`,
+      ],
       ['origen_datos', run.dataSource || dataset?.quality.source || 'Desconocido', 'Fuente histórica'],
       ['funding_estimado_oos', run.estimatedFundingInOos ?? 0, 'Puntos de funding estimado en OOS'],
       ['prueba_final_contaminada', run.finalTestContaminated ? 'Sí' : 'No', 'Contaminación del holdout final 6m'],
+      ['vetos_hmm_oos', vetoStats.oosHmmVetoes, `Rango completo: ${vetoStats.fullRangeHmmVetoes}`],
+      ['vetos_coste_oos', vetoStats.oosCostVetoes, `Rango completo: ${vetoStats.fullRangeCostVetoes}`],
       ['estrategia', `${run.config.strategy} (${stratName})`, run.config.strategyVersion || 'v1'],
       ['mercado', run.config.market, `${run.config.startDate} -> ${run.config.endDate}`],
       ['protocolo', run.config.runMode, `Semilla ${run.config.seed}`],
@@ -426,6 +460,31 @@ export function ReportView({
         <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-300">
           <Info className="h-4 w-4 shrink-0" />
           <span>{run.windowShiftWarning}</span>
+        </div>
+      )}
+
+      {showNoSelectionWarning && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
+            <div className="space-y-1">
+              <div className="font-semibold">
+                Ventanas Walk-Forward sin selección ({wfNoSelectionCount} de {wfTotalCount} · máximo{' '}
+                {wfMaxTrainTrades} ops de ajuste / mínimo exigido: 50)
+              </div>
+              <p className="leading-relaxed opacity-90">
+                Esta estrategia no genera operaciones suficientes en 12 meses de ajuste para validarse en este
+                timeframe. No es evidencia a favor ni en contra. Prueba un timeframe mayor o una estrategia de más
+                frecuencia.
+              </p>
+              {m.totalTrades === 0 && (
+                <div className="pt-0.5 font-mono text-[11px] opacity-85">
+                  Señales vetadas — OOS: HMM {vetoStats.oosHmmVetoes} · Costes {vetoStats.oosCostVetoes} | Rango
+                  completo (referencia): HMM {vetoStats.fullRangeHmmVetoes} · Costes {vetoStats.fullRangeCostVetoes}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -816,7 +875,56 @@ export function ReportView({
 
       {/* TAB 3: Breakdowns */}
       {tab === 'desgloses' && (
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+        <div className="space-y-6">
+          {m.totalTrades === 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-5 dark:border-amber-900/60 dark:bg-amber-950/25">
+              <h2 className="text-sm font-semibold text-amber-950 dark:text-amber-200">
+                Desglose de vetos y bloqueos (0 operaciones OOS)
+              </h2>
+              <p className="mt-1 text-xs text-amber-900/90 dark:text-amber-300/90">
+                No se ejecutaron operaciones fuera de muestra. Recuento de señales bloqueadas por los filtros del motor:
+              </p>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3 font-mono text-xs">
+                <div className="rounded-lg border border-amber-200/80 bg-white/80 p-3 dark:border-amber-900/50 dark:bg-slate-900/70">
+                  <div className="font-sans text-[11px] text-slate-500 dark:text-slate-400">
+                    Señales vetadas por HMM
+                  </div>
+                  <div className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100">
+                    {vetoStats.oosHmmVetoes} OOS
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    Rango completo: {vetoStats.fullRangeHmmVetoes}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-amber-200/80 bg-white/80 p-3 dark:border-amber-900/50 dark:bg-slate-900/70">
+                  <div className="font-sans text-[11px] text-slate-500 dark:text-slate-400">
+                    Señales vetadas por filtro de costes
+                  </div>
+                  <div className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100">
+                    {vetoStats.oosCostVetoes} OOS
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    Rango completo: {vetoStats.fullRangeCostVetoes}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-amber-200/80 bg-white/80 p-3 dark:border-amber-900/50 dark:bg-slate-900/70">
+                  <div className="font-sans text-[11px] text-slate-500 dark:text-slate-400">
+                    Otros rechazos / Sin selección WF
+                  </div>
+                  <div className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100">
+                    {vetoStats.oosOtherVetoes} OOS
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    {wfTotalCount > 0
+                      ? `Sin selección: ${wfNoSelectionCount}/${wfTotalCount} (máx ${wfMaxTrainTrades}/50 ops)`
+                      : 'Modo sin ventanas WF'}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
           {[
             ['Desglose por año', run.breakdowns.byYear],
             ['Desglose por lado', run.breakdowns.bySide],
@@ -863,6 +971,7 @@ export function ReportView({
               </div>
             </div>
           ))}
+          </div>
         </div>
       )}
 

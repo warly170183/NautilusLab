@@ -31,6 +31,7 @@ import {
   runRandomBaselineBenchmark,
   simulateSingleRun,
 } from './backtestEngine';
+import { validateTitanResultPayload } from './version';
 import { buildTitanBacktestPayload } from '../integration/titanBridge';
 import { buildCustomStrategyMeta, buildDefaultParamsFromRisk } from './customStrategyEngine';
 import { verifyHmmNoLookahead } from './hmm';
@@ -1197,8 +1198,9 @@ export function runIntegrityTestSuite(): IntegrityTestResult[] {
     const fvgOk =
       fvgTrade !== undefined &&
       Math.abs(fvgTrade.entryPrice - 118) < 1e-9 &&
-      fvgTrade.entryTime > fvgTssmcBars[612].time &&
-      fvgTrade.entryTime < fvgTssmcBars[613].time &&
+      fvgTrade.entryTime === fvgTssmcBars[613].time &&
+      fvgTrade.ambiguousBar === true &&
+      simFvg.ambiguousBarsCount === 1 &&
       fvgTrade.exitTime === fvgTssmcBars[614].time &&
       fvgTrade.exitReason === 'Objetivo';
 
@@ -2116,6 +2118,335 @@ export function runIntegrityTestSuite(): IntegrityTestResult[] {
       detail: passed
         ? `Motor v${CURRENT_ENGINE_VERSION} validado; ejecuciones antiguas o sintéticas bloqueadas en Titán y resultados contaminados/estimados degradados fuera de Candidata a demo.`
         : `Fallo 3.6: valid=${Boolean(validPayload)}, legacy=${legacyBlocked}, synth=${synthBlocked}, contam=${contamDowngraded}, est=${estDowngraded}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 22. Shared version constant & Titan 422 server guard
+  {
+    const t0 = performance.now();
+    const okCurr = validateTitanResultPayload({
+      runId: 'r_ok',
+      verdict: 'Candidata a demo',
+      engineVersion: CURRENT_ENGINE_VERSION,
+      dataSource: 'OKX API Pública',
+      syntheticData: false,
+      finalTestContaminated: false,
+      hasEstimatedFunding: false,
+    });
+    const rejOld = validateTitanResultPayload({
+      runId: 'r_old',
+      verdict: 'Candidata a demo',
+      engineVersion: '2.0.0',
+      dataSource: 'OKX API Pública',
+    });
+    const rejMissing = validateTitanResultPayload({
+      runId: 'r_missing',
+      verdict: 'Candidata a demo',
+      dataSource: 'OKX API Pública',
+    });
+    const rejSynth = validateTitanResultPayload({
+      runId: 'r_synth',
+      verdict: 'Candidata a demo',
+      engineVersion: CURRENT_ENGINE_VERSION,
+      dataSource: 'Archivo Local Semilla',
+      syntheticData: true,
+    });
+    const rejContam = validateTitanResultPayload({
+      runId: 'r_contam',
+      verdict: 'Candidata a demo',
+      engineVersion: CURRENT_ENGINE_VERSION,
+      dataSource: 'OKX API Pública',
+      finalTestContaminated: true,
+    });
+    const rejEst = validateTitanResultPayload({
+      runId: 'r_est',
+      verdict: 'Candidata a demo',
+      engineVersion: CURRENT_ENGINE_VERSION,
+      dataSource: 'OKX API Pública',
+      hasEstimatedFunding: true,
+      estimatedFundingPoints: 1,
+    });
+
+    const passed =
+      okCurr === null &&
+      rejOld?.status === 422 &&
+      rejMissing?.status === 422 &&
+      rejSynth?.status === 422 &&
+      rejContam?.status === 422 &&
+      rejEst?.status === 422;
+
+    results.push({
+      id: 'shared-version-titan-422-guard',
+      name: 'Ajuste 1: Constante única CURRENT_ENGINE_VERSION en motor y guard 422 Titán',
+      category: 'Validación',
+      passed,
+      detail: passed
+        ? `validateTitanResultPayload acepta únicamente motor v${CURRENT_ENGINE_VERSION} limpio y devuelve HTTP 422 para versiones previas/ausentes, datos semilla, holdout contaminado y funding estimado.`
+        : `Fallo Ajuste 1: ok=${JSON.stringify(okCurr)}, old=${rejOld?.status}, missing=${rejMissing?.status}, synth=${rejSynth?.status}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 23. FVG limit execution timestamp convention (touch -> bar close, open gap -> bar open, conflict -> Ambiguas)
+  {
+    const t0 = performance.now();
+    const startBase = Math.floor(new Date('2026-02-01T00:00:00Z').getTime() / 1000);
+    const makeFvgScenarioBars = (
+      bar612: { o: number; h: number; l: number; c: number },
+      bar613: { o: number; h: number; l: number; c: number },
+      bar614: { o: number; h: number; l: number; c: number }
+    ): Candle[] =>
+      makeSyntheticCandles(625, startBase + 900, 900, (i) => {
+        const b4h = Math.floor(i / 16);
+        let mid = 70 + b4h * 0.85 + (b4h >= 37 ? 5 : 0);
+        if (i >= 584 && i <= 595) mid -= 12;
+        if (i >= 596 && i <= 620) {
+          const pattern: Record<number, { o: number; h: number; l: number; c: number }> = {
+            596: { o: 100, h: 105, l: 96, c: 101 },
+            597: { o: 101, h: 108, l: 97, c: 102 },
+            598: { o: 102, h: 110, l: 98, c: 105 },
+            599: { o: 105, h: 130, l: 104, c: 110 },
+            600: { o: 110, h: 112, l: 100, c: 102 },
+            601: { o: 102, h: 106, l: 96, c: 97 },
+            602: { o: 97, h: 99, l: 90, c: 95 },
+            603: { o: 95, h: 100, l: 94, c: 98 },
+            604: { o: 98, h: 102, l: 95, c: 99 },
+            605: { o: 99, h: 101, l: 87, c: 96 }, // sweep bar, min low = 87 -> stopPrice = 87!
+            606: { o: 96, h: 103, l: 95, c: 101 },
+            607: { o: 101, h: 108, l: 100, c: 106 },
+            608: { o: 106, h: 110, l: 105, c: 108 },
+            609: { o: 108, h: 112, l: 107, c: 109 },
+            610: { o: 109, h: 120, l: 108, c: 118 },
+            611: { o: 118, h: 136, l: 124, c: 134 }, // bullish FVG [112..124] -> limitPrice = 118, risk=31, target=180
+            612: bar612,
+            613: bar613,
+            614: bar614,
+          };
+          if (pattern[i]) return pattern[i];
+          return { o: 128, h: 129, l: 127, c: 128 };
+        }
+        return { o: mid - 0.2, h: mid + 1, l: mid - 1, c: mid + 0.2, v: 500 };
+      });
+
+    const baseSeed = buildSeedDataset('BTC-USDT-SWAP', 1);
+    const fvgCfg: BacktestRequestConfig = {
+      ...makeBaseTestBacktestConfig(baseSeed),
+      strategy: 'TSSMC',
+      params: { stochOversold: 30, targetR: 2, maxBars: 48 },
+      costs: {
+        ...makeBaseTestBacktestConfig(baseSeed).costs,
+        slippageBps: 0,
+        useCostFilter: false,
+        useHmmFilter: false,
+        allowFvgLimitVariant: true,
+      },
+    };
+
+    // Case A: Intrabar limit cross (no stop/target touched on bar 613) -> entryTime MUST equal bar[613].time (close!), NOT mid-bar;
+    // funding at bar[613].time is NOT applied (entry happened at close), funding at bar[614].time IS applied.
+    const barsTouch = makeFvgScenarioBars(
+      { o: 130, h: 132, l: 118.5, c: 128 }, // 612: above 118
+      { o: 127, h: 128, l: 116, c: 126 },   // 613: crosses 118 intrabar, no stop (~84.97) nor target (~232.07)
+      { o: 126, h: 245, l: 125, c: 240 }    // 614: hits target (~232.07)
+    );
+    const fundingTouch: FundingPoint[] = [
+      { time: barsTouch[613].time, rate: 0.01 }, // right at bar 613 close -> MUST NOT charge (entry is at bar 613 close!)
+      { time: barsTouch[614].time, rate: 0.01 }, // bar 614 close (exit bar, adverse to long) -> MUST charge!
+    ];
+    const simTouch = simulateSingleRun({
+      bars: barsTouch,
+      funding: fundingTouch,
+      baseTimeframe: '15m',
+      ctVal: 1,
+      lotSize: 0.01,
+      strategy: 'TSSMC',
+      params: fvgCfg.params,
+      config: fvgCfg,
+      warmupBars: 580,
+    });
+    const trTouch = simTouch.trades[0];
+    const expectedTouchFunding =
+      trTouch ? -(trTouch.contracts * barsTouch[614].close * 1 * 0.01) : 0;
+    const touchOk =
+      trTouch !== undefined &&
+      Math.abs(trTouch.entryPrice - 118) < 1e-9 &&
+      trTouch.entryTime === barsTouch[613].time &&
+      trTouch.ambiguousBar === false &&
+      simTouch.ambiguousBarsCount === 0 &&
+      trTouch.exitReason === 'Objetivo' &&
+      Math.abs(trTouch.fundingUsdt - expectedTouchFunding) < 1e-6;
+
+    // Case B: Open gap across limit on bar 612 -> fills at bar.open (115) at bar open timestamp (bar[612].time - 900)
+    const barsGap = makeFvgScenarioBars(
+      { o: 115, h: 120, l: 114, c: 119 }, // 612: opens at 115 < 118!
+      { o: 119, h: 245, l: 118, c: 240 }, // 613: hits target (~232.07)
+      { o: 240, h: 242, l: 238, c: 240 }
+    );
+    const simGap = simulateSingleRun({
+      bars: barsGap,
+      funding: [],
+      baseTimeframe: '15m',
+      ctVal: 1,
+      lotSize: 0.01,
+      strategy: 'TSSMC',
+      params: fvgCfg.params,
+      config: fvgCfg,
+      warmupBars: 580,
+    });
+    const trGap = simGap.trades[0];
+    const gapOk =
+      trGap !== undefined &&
+      Math.abs(trGap.entryPrice - 115) < 1e-9 &&
+      trGap.entryTime === barsGap[612].time - 900 &&
+      trGap.ambiguousBar === false &&
+      simGap.ambiguousBarsCount === 0 &&
+      trGap.exitReason === 'Objetivo';
+
+    // Case C: Ambiguous bar (bar 613 crosses limit 118 AND touches both stop ~84.97 and target ~232.07)
+    const barsAmb = makeFvgScenarioBars(
+      { o: 130, h: 132, l: 118.5, c: 128 },
+      { o: 127, h: 245, l: 84, c: 120 }, // 613: crosses limit 118, touches stop (~84.97) AND target (~232.07)
+      { o: 120, h: 122, l: 119, c: 121 }
+    );
+    const simAmb = simulateSingleRun({
+      bars: barsAmb,
+      funding: [],
+      baseTimeframe: '15m',
+      ctVal: 1,
+      lotSize: 0.01,
+      strategy: 'TSSMC',
+      params: fvgCfg.params,
+      config: fvgCfg,
+      warmupBars: 580,
+    });
+    const trAmb = simAmb.trades[0];
+    const ambOk =
+      trAmb !== undefined &&
+      Math.abs(trAmb.entryPrice - 118) < 1e-9 &&
+      trAmb.entryTime === barsAmb[613].time &&
+      trAmb.ambiguousBar === true &&
+      simAmb.ambiguousBarsCount === 1 &&
+      trAmb.exitReason === 'Stop' &&
+      trAmb.stopPrice > 84 &&
+      trAmb.stopPrice < 86 &&
+      Math.abs(trAmb.exitPrice - trAmb.stopPrice) < 1e-9;
+
+    const passed = touchOk && gapOk && ambOk;
+    results.push({
+      id: 'fvg-limit-close-gap-ambiguous',
+      name: 'Ajuste 2: FVG límite (cierre de vela, hueco en apertura y vela ambigua)',
+      category: 'Simulación',
+      passed,
+      detail: passed
+        ? 'Cruce intravela registra entrada al cierre exacto (sin media vela ni funding previo), hueco entra al open de apertura, y conflicto límite+stop/objetivo marca Ambiguas=1 con prioridad Stop.'
+        : `Fallo Ajuste 2: touch=${touchOk} (t=${trTouch?.entryTime} vs ${barsTouch[613].time}, fund=${trTouch?.fundingUsdt}), gap=${gapOk} (p=${trGap?.entryPrice}, t=${trGap?.entryTime}, r=${trGap?.exitReason}), amb=${ambOk} (c=${simAmb.ambiguousBarsCount}, r=${trAmb?.exitReason}, stop=${trAmb?.stopPrice}, exit=${trAmb?.exitPrice})`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 24. WF >50% noSelection & 0-OOS HMM/cost veto breakdown summary
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2025-01-01T00:00:00Z').getTime() / 1000);
+    const bars1h = makeSyntheticCandles(16800, startSec + 3600, 3600, (i) => {
+      const cycle = i % 24;
+      const base = 100 + (cycle < 12 ? cycle * 0.45 : (24 - cycle) * 0.45) + i * 0.002;
+      return { o: base - 0.15, h: base + 0.45, l: base - 0.45, c: base + 0.15, v: 400 };
+    });
+    const ds1h = makeRealTestDataset(bars1h, '1h');
+    const customCostStrat = buildCustomStrategyMeta({
+      id: 'p4_cost_nosel',
+      code: 'P4_COST_NOSEL',
+      name: 'Tight Stop Cost Test',
+      isCustom: true,
+      origin: 'usuario',
+      category: 'Test',
+      baseTimeframe: '1h',
+      timeframes: ['1h'],
+      directionMode: 'long_only',
+      mirrorShorts: false,
+      longLogic: 'AND',
+      longConditions: [
+        {
+          id: 'c1',
+          left: { indicator: 'ema', timeframe: '1h', period: 3 },
+          operator: 'crosses_above',
+          right: { kind: 'indicator', indicator: 'ema', timeframe: '1h', period: 9 },
+        },
+      ],
+      shortLogic: 'AND',
+      shortConditions: [],
+      riskPlan: { stopType: 'pct', stopValue: 0.3, targetMode: 'pct', targetValue: 1.0, maxHoldBars: 10 },
+      exitSummary: '',
+      rulesSummary: [],
+      params: [],
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    });
+
+    // Subtest A: Cost filter rejects even widest grid stop (0.40% round-trip / 1.20% >= 0.33 > 0.20R) -> all WF windows noSelection & fullRangeCostVetoes > 100
+    const cfgCostBlock: BacktestRequestConfig = {
+      ...makeBaseTestBacktestConfig(ds1h),
+      strategy: customCostStrat.code,
+      customStrategy: customCostStrat,
+      params: {},
+      runMode: 'walk_forward',
+      costs: {
+        ...makeBaseTestBacktestConfig(ds1h).costs,
+        useHmmFilter: false,
+        useCostFilter: true,
+        costFilterMaxR: 0.2,
+        takerFeePct: 0.2,
+      },
+    };
+    const runCostBlocked = executeBacktestPipeline(ds1h, cfgCostBlock, 1);
+    const noSelAll =
+      runCostBlocked.walkForwardWindows.length >= 1 &&
+      runCostBlocked.walkForwardWindows.every((w) => w.noSelection === true && w.trainTrades === 0);
+    const costSummaryOk =
+      noSelAll &&
+      runCostBlocked.metrics.totalTrades === 0 &&
+      (runCostBlocked.rejectionSummary?.fullRangeCostVetoes ?? 0) > 100 &&
+      (runCostBlocked.rejectionSummary?.oosCostVetoes ?? -1) === 0;
+
+    // Subtest B: HMM vetoes all OOS entries (after >= 50 training ops selected) -> oosHmmVetoes > 0 with 0 OOS trades
+    const wfTrainEndApprox = bars1h[0].time + (10 + 365) * 86400;
+    const wfCutoffApprox = bars1h[bars1h.length - 1].time - 180 * 86400;
+    const hmmOosVetoTimeline = bars1h.map((b) => {
+      const inOos = b.time >= wfTrainEndApprox && b.time <= wfCutoffApprox;
+      return {
+        time: b.time,
+        state: (inOos ? 'sideways' : 'strong_up') as 'sideways' | 'strong_up',
+        probabilities: inOos
+          ? { strong_down: 0, down: 0, sideways: 1, up: 0, strong_up: 0 }
+          : { strong_down: 0, down: 0, sideways: 0, up: 0, strong_up: 1 },
+      };
+    });
+    const runHmmBlockedOos = executeBacktestPipeline(
+      ds1h,
+      {
+        ...cfgCostBlock,
+        costs: { ...cfgCostBlock.costs, useHmmFilter: true, useCostFilter: false, takerFeePct: 0.05 },
+      },
+      2,
+      undefined,
+      { hmmTimelineOverride: hmmOosVetoTimeline }
+    );
+    const hmmSummaryOk =
+      runHmmBlockedOos.metrics.totalTrades === 0 &&
+      (runHmmBlockedOos.rejectionSummary?.oosHmmVetoes ?? 0) > 0 &&
+      (runHmmBlockedOos.rejectionSummary?.oosCostVetoes ?? -1) === 0;
+
+    const passed = costSummaryOk && hmmSummaryOk;
+    results.push({
+      id: 'no-selection-zero-oos-rejection-summary',
+      name: 'Ajuste 3: Resumen Sin selección y desglose de vetos HMM/costes con 0 ops OOS',
+      category: 'Validación',
+      passed,
+      detail: passed
+        ? `Costes vetaron ${runCostBlocked.rejectionSummary?.fullRangeCostVetoes} señales en rango (${runCostBlocked.walkForwardWindows.length} ventanas sin selección) y HMM vetó ${runHmmBlockedOos.rejectionSummary?.oosHmmVetoes} señales en OOS con 0 operaciones.`
+        : `Fallo Ajuste 3: costOk=${costSummaryOk} (fullCost=${runCostBlocked.rejectionSummary?.fullRangeCostVetoes}), hmmOk=${hmmSummaryOk} (oosHmm=${runHmmBlockedOos.rejectionSummary?.oosHmmVetoes})`,
       durationMs: Math.round(performance.now() - t0),
     });
   }

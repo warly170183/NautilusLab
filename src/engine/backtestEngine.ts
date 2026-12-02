@@ -39,11 +39,12 @@ import {
   type PrecomputedStrategyContext,
   STRATEGY_DEFINITIONS,
 } from './strategies';
+import { CURRENT_ENGINE_VERSION, isLegacyEngineVersion } from './version';
 
-export const CURRENT_ENGINE_VERSION = '3.0.0';
+export { CURRENT_ENGINE_VERSION };
 
 export function isLegacyEngineRun(run: Pick<BacktestRun, 'engineVersion'>): boolean {
-  return run.engineVersion !== CURRENT_ENGINE_VERSION;
+  return isLegacyEngineVersion(run.engineVersion);
 }
 
 export interface PriorRunHoldoutRef {
@@ -294,6 +295,7 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
     entryTime: number; // Real execution timestamp (UTC seconds)
     entryBar: number;
     isLimitEntry: boolean;
+    filledAtOpen?: boolean;
     stopPrice: number;
     targetPrice: number;
     maxHoldBars: number;
@@ -482,9 +484,9 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
             : bar.high > pendingLimit.limitPrice);
         if (crossedLimit) {
           const entryPrice = gappedAtOpen ? bar.open : pendingLimit.limitPrice;
-          const entryExecTime = gappedAtOpen
-            ? bar.time - baseTfSec
-            : bar.time - Math.max(1, Math.floor(baseTfSec / 2));
+          // Conservative timestamp convention: open-gapped fills execute at bar open (bar.time - baseTfSec);
+          // intrabar limit touches/crosses register strictly at the bar close (bar.time), never mid-bar.
+          const entryExecTime = gappedAtOpen ? bar.time - baseTfSec : bar.time;
           const validSide =
             pendingLimit.side === 'long'
               ? entryPrice > pendingLimit.stopPrice
@@ -542,6 +544,7 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
                   entryTime: entryExecTime,
                   entryBar: i,
                   isLimitEntry: true,
+                  filledAtOpen: gappedAtOpen,
                   stopPrice: pendingLimit.stopPrice,
                   targetPrice: pendingLimit.targetPrice,
                   maxHoldBars: pendingLimit.maxHoldBars,
@@ -565,15 +568,18 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
     if (openPos) {
       timeInMarketBars++;
 
-      // On limit execution bar, stop can hit intrabar, while target only counts from next bar
-      const canCheckTarget = !openPos.isLimitEntry || i > openPos.entryBar;
+      // Intrabar FVG limit fills register at bar close (never mid-bar); do not assume favorable order
+      // if the same bar also touched target/stop — record intrabar conflict under the Ambiguas counter.
+      const isIntrabarLimitEntryBar =
+        openPos.isLimitEntry && i === openPos.entryBar && !openPos.filledAtOpen;
+      const canCheckTarget = !isIntrabarLimitEntryBar;
       const stopHit =
         openPos.side === 'long' ? bar.low <= openPos.stopPrice : bar.high >= openPos.stopPrice;
-      const targetHit =
-        canCheckTarget &&
-        (openPos.side === 'long' ? bar.high >= openPos.targetPrice : bar.low <= openPos.targetPrice);
+      const rawTargetHit =
+        openPos.side === 'long' ? bar.high >= openPos.targetPrice : bar.low <= openPos.targetPrice;
+      const targetHit = canCheckTarget && rawTargetHit;
 
-      if (stopHit && targetHit) {
+      if ((stopHit && rawTargetHit) || (isIntrabarLimitEntryBar && (stopHit || rawTargetHit))) {
         ambiguousBarsCount++;
         openPos.ambiguous = true;
       }
@@ -609,7 +615,7 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
           exitPrice =
             openPos.side === 'long' ? bar.close * (1 - slipRatio) : bar.close * (1 + slipRatio);
         }
-      } else {
+      } else if (!isIntrabarLimitEntryBar) {
         // Strategy management on closed bar
         const action = manageOpenPosition(ctx, i, strategy, openPos.side, openPos.stopPrice);
         if (action?.closeNow) {
@@ -1178,6 +1184,33 @@ function buildBreakdowns(trades: TradeRecord[]) {
     bySide: bucketize((t) => (t.side === 'long' ? 'Largo' : 'Corto')),
     byExitReason: bucketize((t) => t.exitReason),
     byRegime: bucketize((t) => t.regimeAtEntry),
+  };
+}
+
+function buildRejectionSummary(
+  oosRejections: RejectionRecord[],
+  fullRangeRejections: RejectionRecord[]
+) {
+  let oosHmmVetoes = 0;
+  let oosCostVetoes = 0;
+  let oosOtherVetoes = 0;
+  for (const r of oosRejections) {
+    if (r.reason.startsWith('HMM vetó')) oosHmmVetoes++;
+    else if (r.reason.startsWith('Filtro de coste')) oosCostVetoes++;
+    else oosOtherVetoes++;
+  }
+  let fullRangeHmmVetoes = 0;
+  let fullRangeCostVetoes = 0;
+  for (const r of fullRangeRejections) {
+    if (r.reason.startsWith('HMM vetó')) fullRangeHmmVetoes++;
+    else if (r.reason.startsWith('Filtro de coste')) fullRangeCostVetoes++;
+  }
+  return {
+    oosHmmVetoes,
+    oosCostVetoes,
+    oosOtherVetoes,
+    fullRangeHmmVetoes,
+    fullRangeCostVetoes,
   };
 }
 
@@ -1760,6 +1793,7 @@ export function executeBacktestPipeline(
       hmmComparison,
       hmmTimeline: fullHmm.timeline,
       breakdowns: buildBreakdowns(mainSim.trades),
+      rejectionSummary: buildRejectionSummary([], mainSim.rejections),
       syntheticData: false,
       estimatedFundingInPeriod: periodFundingAudit.estimatedFundingPoints,
       estimatedFundingInOos: 0,
@@ -2443,6 +2477,7 @@ export function executeBacktestPipeline(
     hmmComparison,
     hmmTimeline: wfBars.length > 0 ? wfHmm.timeline : fullHmm.timeline,
     breakdowns: buildBreakdowns(oosSim.trades),
+    rejectionSummary: buildRejectionSummary(oosSim.rejections, mainSim.rejections),
     syntheticData: false,
     estimatedFundingInPeriod: periodFundingAudit.estimatedFundingPoints,
     estimatedFundingInOos,

@@ -801,6 +801,9 @@ export function ManualView({ dark, onNavigate }: Props) {
             <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
               <strong>Regla práctica:</strong> si colocas un Stop demasiado ceñido (p.ej. 0,30%) con comisiones taker de 0,05% por lado (0,10% ida y vuelta), las comisiones representan más de un cuarto de tu riesgo (<span className="font-mono">0,25R &gt; 0,20R</span>). NautiLab descarta esa entrada automáticamente en la simulación para proteger tu esperanza matemática real.
             </p>
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              <strong>Órdenes límite FVG (convención conservadora):</strong> si la vela cruza el límite dentro del rango intravela (sin hueco de apertura), la entrada se registra en la <strong>hora de cierre de esa vela</strong> y nunca antes (sin aproximaciones de media vela). Si cruza el límite con hueco en la apertura, entra al precio de apertura en la hora de inicio de la vela. Cuando una misma vela toca el límite y el stop/objetivo, el conflicto queda registrado en el contador <strong>Ambiguas</strong> (priorizando el stop si se toca) sin asumir un orden favorable intravela.
+            </p>
           </div>
         </div>
       </section>

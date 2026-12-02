@@ -466,6 +466,13 @@ export interface BacktestRun {
     byExitReason: BreakdownBucket[];
     byRegime: BreakdownBucket[];
   };
+  rejectionSummary?: {
+    oosHmmVetoes: number;
+    oosCostVetoes: number;
+    oosOtherVetoes: number;
+    fullRangeHmmVetoes: number;
+    fullRangeCostVetoes: number;
+  };
   syntheticData?: boolean;
   estimatedFundingInPeriod?: number;
   estimatedFundingInOos?: number;
