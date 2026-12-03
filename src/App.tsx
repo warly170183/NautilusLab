@@ -424,9 +424,18 @@ export default function App() {
       syntheticData: isSyntheticOrContaminatedRun(r, datasets),
     }));
 
+    const supportDatasets =
+      config.supportDatasetIds && config.supportDatasetIds.length > 0
+        ? config.supportDatasetIds
+            .filter((id) => id !== dataset.id)
+            .map((id) => datasets.find((d) => d.id === id))
+            .filter((d): d is DatasetRecord => Boolean(d))
+        : undefined;
+
     const req: WorkerRequestMessage = {
       type: 'START',
       dataset,
+      supportDatasets,
       config,
       attemptNumber,
       priorRuns,

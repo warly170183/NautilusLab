@@ -144,6 +144,18 @@ export function ReportView({
       ['estrategia', `${run.config.strategy} (${stratName})`, run.config.strategyVersion || 'v1'],
       ['mercado', run.config.market, `${run.config.startDate} -> ${run.config.endDate}`],
       ['protocolo', run.config.runMode, `Semilla ${run.config.seed}`],
+      [
+        'modo_seleccion',
+        run.selectionMode === 'pooled' ? 'pooled' : 'single',
+        run.selectionMode === 'pooled'
+          ? 'Parámetros elegidos conjuntamente; veredicto exclusivo del activo evaluado'
+          : 'Solo activo evaluado',
+      ],
+      [
+        'activos_apoyo',
+        (run.supportAssets ?? []).map((s) => `${s.market} (${s.sha256.slice(0, 8)})`).join('; ') || 'Ninguno',
+        'Activos usados solo en ajuste WF (0 ops en OOS/prueba final)',
+      ],
       ['hash_datos_sha256', run.dataHash, 'Integridad del histórico'],
       ['veredicto', isSyntheticRun ? 'No válido: datos sintéticos' : isLegacyRun ? 'Motor antiguo: veredicto no válido' : run.verdict, run.verdictReason],
       ['neto_usdt', m.netUsdt.toFixed(4), 'Resultado neto OOS en USDT'],
@@ -198,12 +210,22 @@ export function ReportView({
     }
 
     for (const w of run.walkForwardWindows) {
+      const contribStr =
+        w.poolContributions && w.poolContributions.length > 0
+          ? ` | Pool: ${w.poolContributions
+              .map((c) =>
+                c.participated === false
+                  ? `${c.symbol.replace('-USDT-SWAP', '')}:excl`
+                  : `${c.symbol.replace('-USDT-SWAP', '')}:${c.trainTrades}`
+              )
+              .join(' ')}`
+          : '';
       lines.push(
         [
           'VENTANAS_WALK_FORWARD',
           `WF_${w.windowIndex}`,
           w.testExpectancyR.toFixed(4),
-          `${new Date(w.testStart * 1000).toISOString().slice(0, 10)}->${new Date(w.testEnd * 1000).toISOString().slice(0, 10)} | Ops ${w.testTrades} | Neto ${w.testNetUsdt.toFixed(2)} USDT | Ajuste ${w.trainTrades} ops (${w.trainExpectancyR.toFixed(3)}R)`,
+          `${new Date(w.testStart * 1000).toISOString().slice(0, 10)}->${new Date(w.testEnd * 1000).toISOString().slice(0, 10)} | Ops ${w.testTrades} | Neto ${w.testNetUsdt.toFixed(2)} USDT | Ajuste ${w.trainTrades} ops (${w.trainExpectancyR.toFixed(3)}R)${contribStr}`,
         ]
           .map(csvEscape)
           .join(',')
@@ -455,6 +477,19 @@ export function ReportView({
           </div>
         </div>
       </div>
+
+      {run.selectionMode === 'pooled' && (run.supportAssets?.length ?? 0) > 0 && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-teal-300 bg-teal-50/80 px-4 py-3 text-xs text-teal-950 dark:border-teal-800/70 dark:bg-teal-950/35 dark:text-teal-200">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
+          <span>
+            <strong>Walk-Forward con activos de apoyo:</strong> los parámetros se eligieron con{' '}
+            <strong>{1 + (run.supportAssets?.length ?? 0)} activos</strong> (
+            {[run.config.market, ...(run.supportAssets?.map((s) => s.market) ?? [])].join(', ')}). El veredicto,
+            métricas OOS, bootstrap, referencia aleatoria y prueba final son{' '}
+            <strong>solo de {run.config.market}</strong>.
+          </span>
+        </div>
+      )}
 
       {run.windowShiftWarning && (
         <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-300">
@@ -733,7 +768,11 @@ export function ReportView({
             </div>
           </div>
 
-          {run.walkForwardWindows.length > 0 && (
+          {run.walkForwardWindows.length > 0 && (() => {
+            const hasPoolContrib = run.walkForwardWindows.some(
+              (w) => w.poolContributions && w.poolContributions.length > 0
+            );
+            return (
             <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Ventanas Walk-Forward fuera de muestra (12m ajuste / 3m prueba)
@@ -745,6 +784,9 @@ export function ReportView({
                       <th className="py-2 pr-3 font-medium">Ventana</th>
                       <th className="py-2 pr-3 font-medium">Periodo prueba</th>
                       <th className="py-2 pr-3 font-medium">Parámetros ajustados</th>
+                      {hasPoolContrib && (
+                        <th className="py-2 pr-3 font-medium">Aportación de ajuste</th>
+                      )}
                       <th className="py-2 pr-3 text-right font-medium">Ajuste (Ops / Esp.)</th>
                       <th className="py-2 pr-3 text-right font-medium">Ops prueba</th>
                       <th className="py-2 pr-3 text-right font-medium">Esperanza prueba</th>
@@ -765,6 +807,32 @@ export function ReportView({
                             .map(([k, v]) => `${k}=${v}`)
                             .join(', ')}
                         </td>
+                        {hasPoolContrib && (
+                          <td className="py-2 pr-3 text-[11px] text-slate-600 dark:text-slate-300">
+                            {w.poolContributions && w.poolContributions.length > 0 ? (
+                              <div className="flex flex-wrap gap-x-2 gap-y-0.5">
+                                {w.poolContributions.map((c) => {
+                                  const shortSym = c.symbol.replace('-USDT-SWAP', '');
+                                  return c.participated === false ? (
+                                    <span
+                                      key={c.datasetId}
+                                      title={c.exclusionReason || 'Excluido de esta ventana por historia insuficiente'}
+                                      className="text-slate-400 dark:text-slate-500"
+                                    >
+                                      {shortSym}: excl.
+                                    </span>
+                                  ) : (
+                                    <span key={c.datasetId}>
+                                      {shortSym}: {c.trainTrades}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                        )}
                         <td className="py-2 pr-3 text-right text-slate-500">
                           {w.trainTrades} / {w.trainExpectancyR.toFixed(3)}R
                         </td>
@@ -788,7 +856,8 @@ export function ReportView({
                 </table>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {run.neighborHeatmap && run.neighborHeatmap.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">

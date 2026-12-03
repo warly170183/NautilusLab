@@ -934,6 +934,21 @@ async function startServer() {
         criteriaPassedCount:
           typeof body.criteriaPassedCount === 'number' ? body.criteriaPassedCount : undefined,
         equitySummary: Array.isArray(body.equitySummary) ? body.equitySummary.slice(0, 60) : undefined,
+        selectionMode: body.selectionMode === 'pooled' ? 'pooled' : body.selectionMode === 'single' ? 'single' : undefined,
+        supportAssets: Array.isArray(body.supportAssets)
+          ? body.supportAssets
+              .filter(
+                (s): s is Record<string, unknown> =>
+                  Boolean(s) && typeof s === 'object' && typeof (s as Record<string, unknown>).market === 'string'
+              )
+              .slice(0, 32)
+              .map((s) => ({
+                datasetId: String(s.datasetId || ''),
+                market: String(s.market || ''),
+                sha256: String(s.sha256 || ''),
+                timeframe: String(s.timeframe || '15m'),
+              }))
+          : undefined,
         dataHash: String(body.dataHash || ''),
         dataSource,
         engineVersion,

@@ -97,6 +97,7 @@ const CHAPTERS: ChapterSpec[] = [
     goal: 'Simular la estrategia respetando latencia de apertura t+1, comisiones reales, deslizamiento, tope 5x y protección de muestra final.',
     steps: [
       'Selecciona el activo, elige el protocolo Walk-Forward (12m/3m) + Prueba final 6m y fija una semilla reproducible. Los indicadores y el HMM arrancan antes de cada ventana con historia previa causal.',
+      'Si evalúas una estrategia selectiva (p.ej. TSSMC), puedes marcar activos de apoyo compatibles (mismo timeframe, origen, cierre UTC y funding real completo): el ajuste de parámetros agrupa las operaciones de entrenamiento (>= 50 conjuntas), excluyendo automáticamente en ventanas tempranas activos con menor historial (como SUI), mientras el veredicto OOS, bootstrap y prueba final siguen siendo exclusivos del activo principal.',
       'Mantén activos el filtro de coste (<= 0,20R) y el filtro HMM de 5 estados, que se aplica por igual en entrenamiento, prueba OOS y prueba final.',
       'Si el tramo final de 6 meses ya fue evaluado anteriormente para esa estrategia y mercado (incluso cambiando de versión), el informe queda marcado como «Prueba final contaminada» y no puede ser «Candidata a demo».',
     ],

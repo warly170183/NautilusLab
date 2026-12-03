@@ -2451,5 +2451,551 @@ export function runIntegrityTestSuite(): IntegrityTestResult[] {
     });
   }
 
+  // Shared helper for Fase 5 Pooled Walk-Forward tests (4h bars, deterministic closed timestamps)
+  const makePooledTestCustomStrat = (): CustomStrategyDefinition =>
+    buildCustomStrategyMeta({
+      id: 'pooled_wf_test_strat',
+      code: 'POOL_TEST',
+      name: 'Pooled WF Test Strat',
+      isCustom: true,
+      origin: 'usuario',
+      category: 'Test',
+      baseTimeframe: '4h',
+      timeframes: ['4h'],
+      directionMode: 'long_only',
+      mirrorShorts: false,
+      longLogic: 'AND',
+      longConditions: [
+        {
+          id: 'c_trig',
+          left: { indicator: 'high', timeframe: '4h' },
+          operator: 'gt',
+          right: { kind: 'constant', value: 105 },
+        },
+      ],
+      shortLogic: 'AND',
+      shortConditions: [],
+      riskPlan: {
+        stopType: 'pct',
+        stopValue: 1.0,
+        targetMode: 'pct',
+        targetValue: 4.5,
+        maxHoldBars: 6,
+      },
+      exitSummary: '',
+      rulesSummary: [],
+      // Single axis with exactly two values: 1.0 (Combo X) and 3.0 (Combo Y)
+      params: [
+        {
+          key: 'stopValue',
+          label: 'Stop %',
+          min: 1.0,
+          max: 3.0,
+          step: 2.0,
+          defaultValue: 1.0,
+          unit: '%',
+        },
+      ],
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    });
+
+  const makeControlled4hPoolAsset = (
+    id: string,
+    market: string,
+    totalBars: number,
+    startSec: number,
+    triggerIndices: Set<number>,
+    dipLowOnEntryBar: number
+  ): DatasetRecord => {
+    const bars = makeSyntheticCandles(totalBars, startSec + 14400, 14400, (i) => {
+      if (triggerIndices.has(i)) {
+        return { o: 100, h: 106.0, l: 99.5, c: 100.0, v: 500 };
+      }
+      if (triggerIndices.has(i - 1)) {
+        return { o: 100, h: 100.5, l: dipLowOnEntryBar, c: 100.0, v: 500 };
+      }
+      if (triggerIndices.has(i - 2)) {
+        return { o: 100, h: 105.0, l: 99.5, c: 100.0, v: 500 };
+      }
+      return { o: 100, h: 100.5, l: 99.5, c: 100.0, v: 500 };
+    });
+    const base = makeRealTestDataset(bars, '4h', () => 0);
+    return {
+      ...base,
+      id,
+      market,
+      label: `${market} · OKX 4h`,
+      quality: auditDataQuality(bars, base.funding, '4h', 'OKX API Pública', `sha_${id}`, 0, 0, {
+        syntheticOrContaminated: false,
+      }),
+    };
+  };
+
+  const makePooledBaseCfg = (
+    ds: DatasetRecord,
+    strat: CustomStrategyDefinition,
+    supportDatasetIds?: string[]
+  ): BacktestRequestConfig => ({
+    ...makeBaseTestBacktestConfig(ds),
+    datasetId: ds.id,
+    market: ds.market,
+    ...(supportDatasetIds !== undefined ? { supportDatasetIds } : {}),
+    strategy: strat.code,
+    customStrategy: strat,
+    params: { stopValue: 1.0, targetValue: 4.5 },
+    runMode: 'walk_forward',
+    seed: 42,
+    costs: {
+      ...makeBaseTestBacktestConfig(ds).costs,
+      makerFeePct: 0,
+      takerFeePct: 0,
+      slippageBps: 0,
+      useCostFilter: false,
+      useHmmFilter: false,
+    },
+  });
+
+  // 25. Empty supportDatasetIds ([] / undefined) produces bit-for-bit identical baseline hash
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    const trigs = new Set<number>();
+    for (let i = 40; i < 4200; i += 35) trigs.add(i);
+    const ds = makeControlled4hPoolAsset('base_empty', 'BTC-USDT-SWAP', 4320, startSec, trigs, 99.5);
+
+    const runUndef = executeBacktestPipeline(ds, makePooledBaseCfg(ds, strat, undefined), 1);
+    const runEmpty = executeBacktestPipeline(ds, makePooledBaseCfg(ds, strat, []), 1, undefined, {
+      supportDatasets: [],
+    });
+
+    const fpUndef = computeDatasetSha256Sync(
+      ds.candles,
+      ds.funding
+    );
+    const hUndef = JSON.stringify({
+      m: runUndef.metrics,
+      t: runUndef.trades,
+      w: runUndef.walkForwardWindows,
+      c: runUndef.criteria,
+      dh: runUndef.dataHash,
+      sm: runUndef.selectionMode,
+    });
+    const hEmpty = JSON.stringify({
+      m: runEmpty.metrics,
+      t: runEmpty.trades,
+      w: runEmpty.walkForwardWindows,
+      c: runEmpty.criteria,
+      dh: runEmpty.dataHash,
+      sm: runEmpty.selectionMode,
+    });
+
+    const passed =
+      Boolean(fpUndef) &&
+      hUndef === hEmpty &&
+      runEmpty.selectionMode === 'single' &&
+      runEmpty.dataHash === ds.quality.sha256;
+
+    results.push({
+      id: 'pooled-wf-empty-support-identical',
+      name: 'WF apoyo 1: supportDatasetIds vacío/ausente es idéntico bit a bit al motor base',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? `Resultados, trades, ventanas WF, criterios, selectionMode='single' y dataHash idénticos con supportDatasetIds undefined vs [].`
+        : `Fallo paridad base: eq=${hUndef === hEmpty}, mode=${runEmpty.selectionMode}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 26. Pooled parameter selection unlocks >= 50 trades and maximizes pooled sumR/totalN (not mean of per-asset E[R])
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    // WF #1 train spans bars ~15..2205 (4320 bars = 720d; wfCutoff=540d -> bars 0..3240)
+    // Asset A: 10 trades in WF #1 train (low=99.5 -> Combo X +4.5R, Combo Y +1.5R; E_A(X)=+4.5, E_A(Y)=+1.5)
+    const trigsA = new Set<number>();
+    for (let k = 0; k < 10; k++) trigsA.add(40 + k * 180);
+    // OOS triggers for A inside WF #1 test (~days 367..457 -> bars ~2210..2740)
+    trigsA.add(2250);
+    trigsA.add(2350);
+
+    // Asset B: 60 trades in WF #1 train (low=98.5 -> Combo X hits 1% stop at -1.0R, Combo Y wins +1.5R)
+    // Unweighted mean: X = (+4.5 + -1.0)/2 = +1.75R > Y = (+1.5 + +1.5)/2 = +1.50R.
+    // True pooled sumR/N (N=70 >= 50): X = (45 - 60)/70 = -0.2143R vs Y = (15 + 90)/70 = +1.5000R -> MUST pick Y (stopValue=3)!
+    const trigsB = new Set<number>();
+    for (let k = 0; k < 60; k++) trigsB.add(30 + k * 34);
+
+    const dsA = makeControlled4hPoolAsset('pool_a', 'BTC-USDT-SWAP', 4320, startSec, trigsA, 99.5);
+    const dsB = makeControlled4hPoolAsset('pool_b', 'ETH-USDT-SWAP', 4320, startSec, trigsB, 98.5);
+
+    const runSingle = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat), 1);
+    const runPooled = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB.id]), 2, undefined, {
+      supportDatasets: [dsB],
+    });
+
+    const wSingle = runSingle.walkForwardWindows[0];
+    const wPooled = runPooled.walkForwardWindows[0];
+    const cA = wPooled?.poolContributions?.find((c) => c.datasetId === dsA.id);
+    const cB = wPooled?.poolContributions?.find((c) => c.datasetId === dsB.id);
+
+    const singleOk = Boolean(wSingle?.noSelection) && wSingle?.trainTrades === 10;
+    const pooledOk =
+      Boolean(wPooled) &&
+      wPooled.noSelection === false &&
+      wPooled.selectedParams.stopValue === 3 &&
+      wPooled.trainTrades === 70 &&
+      Math.abs(wPooled.trainExpectancyR - 1.5) < 0.02 &&
+      cA?.trainTrades === 10 &&
+      cB?.trainTrades === 60 &&
+      wPooled.testTrades === 2;
+
+    const passed = singleOk && pooledOk;
+    results.push({
+      id: 'pooled-wf-weighted-sumr-selection',
+      name: 'WF apoyo 2: Selección conjunta (10 + 60 = 70 >= 50 ops) usa sumR/N y desbloquea ventana',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? `Solo A: Sin selección (10/50 ops). A+B: elige stop=3.0% con 70 ops (A:10 + B:60) y E=${wPooled.trainExpectancyR.toFixed(3)}R (superando media simple errónea de stop=1.0%), y prueba solo las 2 ops OOS de A.`
+        : `Fallo selección conjunta: single=(noSel=${wSingle?.noSelection}, tr=${wSingle?.trainTrades}), pooled=(stop=${wPooled?.selectedParams?.stopValue}, tr=${wPooled?.trainTrades}, exp=${wPooled?.trainExpectancyR}, cA=${cA?.trainTrades}, cB=${cB?.trainTrades}, oos=${wPooled?.testTrades})`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 27. Zero future leakage in support asset: altering support bars strictly after trainEnd causes zero change in WF #1
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    const trigsA = new Set<number>();
+    for (let k = 0; k < 10; k++) trigsA.add(40 + k * 180);
+    const trigsB = new Set<number>();
+    for (let k = 0; k < 60; k++) trigsB.add(30 + k * 34);
+
+    const dsA = makeControlled4hPoolAsset('caus_a', 'BTC-USDT-SWAP', 4320, startSec, trigsA, 99.5);
+    const dsB1 = makeControlled4hPoolAsset('caus_b', 'ETH-USDT-SWAP', 4320, startSec, trigsB, 98.5);
+
+    const run1 = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB1.id]), 1, undefined, {
+      supportDatasets: [dsB1],
+    });
+    const wf1TrainEnd = run1.walkForwardWindows[0].trainEnd;
+
+    // Mutate support bars strictly > wf1TrainEnd with extreme crashes & signals
+    const mutatedBarsB = dsB1.candles.map((b, idx) =>
+      b.time > wf1TrainEnd
+        ? {
+            ...b,
+            open: 100,
+            high: idx % 2 === 0 ? 150 : 101,
+            low: 10,
+            close: idx % 2 === 0 ? 140 : 20,
+          }
+        : b
+    );
+    const dsB2: DatasetRecord = {
+      ...dsB1,
+      candles: mutatedBarsB,
+      quality: auditDataQuality(mutatedBarsB, dsB1.funding, '4h', 'OKX API Pública', 'sha_caus_b2', 0, 0, {
+        syntheticOrContaminated: false,
+      }),
+    };
+    const run2 = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB2.id]), 2, undefined, {
+      supportDatasets: [dsB2],
+    });
+
+    const w1 = run1.walkForwardWindows[0];
+    const w2 = run2.walkForwardWindows[0];
+    const passed =
+      JSON.stringify(w1.selectedParams) === JSON.stringify(w2.selectedParams) &&
+      w1.trainTrades === w2.trainTrades &&
+      w1.trainExpectancyR === w2.trainExpectancyR &&
+      JSON.stringify(w1.poolContributions) === JSON.stringify(w2.poolContributions);
+
+    results.push({
+      id: 'pooled-wf-support-causality-trainend',
+      name: 'WF apoyo 3: Alterar barras de apoyo > trainEnd no cambia selección WF #1 (cero fuga)',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? `Mutaciones extremas tras trainEnd en activo de apoyo producen idéntico selectedParams, trainTrades (${w1.trainTrades}) y aportaciones.`
+        : `Fallo causalidad trainEnd: w1=${JSON.stringify(w1)}, w2=${JSON.stringify(w2)}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 28. OOS, equity, bootstrap CI, drawdown, 3x3 stability and random baseline isolation
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    const trigsA = new Set<number>();
+    for (let k = 0; k < 10; k++) trigsA.add(40 + k * 180);
+    for (let k = 0; k < 12; k++) trigsA.add(2230 + k * 35); // OOS test trades on A only
+
+    const trigsB = new Set<number>();
+    for (let k = 0; k < 60; k++) trigsB.add(30 + k * 34);
+
+    const dsA = makeControlled4hPoolAsset('iso_a', 'BTC-USDT-SWAP', 4320, startSec, trigsA, 99.5);
+    const dsB1 = makeControlled4hPoolAsset('iso_b', 'ETH-USDT-SWAP', 4320, startSec, trigsB, 98.5);
+    const run1 = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB1.id]), 1, undefined, {
+      supportDatasets: [dsB1],
+    });
+    const wf1 = run1.walkForwardWindows[0];
+
+    // Destroy dsB prices strictly inside WF #1 test window [testStart, testEnd)
+    const barsB2 = dsB1.candles.map((b, idx) =>
+      b.time >= wf1.testStart && b.time < wf1.testEnd
+        ? { ...b, open: 100, high: 200, low: 5, close: idx % 2 === 0 ? 190 : 10 }
+        : b
+    );
+    const dsB2: DatasetRecord = {
+      ...dsB1,
+      candles: barsB2,
+      quality: auditDataQuality(barsB2, dsB1.funding, '4h', 'OKX API Pública', 'sha_iso_b2', 0, 0, {
+        syntheticOrContaminated: false,
+      }),
+    };
+    const run2 = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB2.id]), 2, undefined, {
+      supportDatasets: [dsB2],
+    });
+
+    const wf2 = run2.walkForwardWindows[0];
+    const passed =
+      run1.trades.length === 12 &&
+      JSON.stringify(run1.trades) === JSON.stringify(run2.trades) &&
+      JSON.stringify(run1.equityCurve) === JSON.stringify(run2.equityCurve) &&
+      run1.metrics.ci95LowerR === run2.metrics.ci95LowerR &&
+      run1.metrics.ci95UpperR === run2.metrics.ci95UpperR &&
+      run1.metrics.maxDrawdownPct === run2.metrics.maxDrawdownPct &&
+      run1.metrics.randomPercentile === run2.metrics.randomPercentile &&
+      JSON.stringify(run1.neighborHeatmap) === JSON.stringify(run2.neighborHeatmap) &&
+      wf1.testTrades === wf2.testTrades &&
+      wf1.testNetUsdt === wf2.testNetUsdt;
+
+    results.push({
+      id: 'pooled-wf-oos-isolation',
+      name: 'WF apoyo 4: Aislamiento total de OOS, equity, bootstrap, DD, 3x3 y referencia aleatoria',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? `Las 12 operaciones OOS, curva de equidad, IC 95% [${run1.metrics.ci95LowerR.toFixed(3)}, ${run1.metrics.ci95UpperR.toFixed(3)}], DD, estabilidad 3×3 y percentil aleatorio P${run1.metrics.randomPercentile.toFixed(1)} de A permanecen invariantes.`
+        : `Fallo aislamiento OOS: tradesEq=${run1.trades.length}/${run2.trades.length}, wf1=${wf1.testNetUsdt}, wf2=${wf2.testNetUsdt}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 29. Pooled trades < 50 -> window still closes with noSelection: true and positive: false
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    const trigsA = new Set<number>();
+    for (let k = 0; k < 10; k++) trigsA.add(40 + k * 180);
+    const trigsB = new Set<number>();
+    for (let k = 0; k < 15; k++) trigsB.add(50 + k * 120);
+
+    const dsA = makeControlled4hPoolAsset('under50_a', 'BTC-USDT-SWAP', 4320, startSec, trigsA, 99.5);
+    const dsB = makeControlled4hPoolAsset('under50_b', 'ETH-USDT-SWAP', 4320, startSec, trigsB, 99.5);
+    const run = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB.id]), 1, undefined, {
+      supportDatasets: [dsB],
+    });
+    const wf = run.walkForwardWindows[0];
+    const passed =
+      Boolean(wf) &&
+      wf.trainTrades === 25 &&
+      wf.noSelection === true &&
+      wf.positive === false &&
+      wf.testTrades === 0;
+
+    results.push({
+      id: 'pooled-wf-below-50-no-selection',
+      name: 'WF apoyo 5: Si la suma conjunta es < 50 ops (10 + 15 = 25), la ventana queda Sin selección',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? `Suma conjunta 25 < 50 cierra correctamente como noSelection=true, positive=false y 0 ops OOS.`
+        : `Fallo < 50 ops conjuntas: trainTrades=${wf?.trainTrades}, noSel=${wf?.noSelection}, pos=${wf?.positive}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 30. Invalid support dataset rejection (synthetic, incomplete funding, diff timeframe, diff source, legacy timestamp)
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    const trigs = new Set<number>([40, 200]);
+    const dsA = makeControlled4hPoolAsset('val_a', 'BTC-USDT-SWAP', 4320, startSec, trigs, 99.5);
+    const dsValidB = makeControlled4hPoolAsset('val_b', 'ETH-USDT-SWAP', 4320, startSec, trigs, 99.5);
+
+    const expectThrows = (badSup: DatasetRecord, expectedPattern: RegExp): boolean => {
+      try {
+        executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [badSup.id]), 1, undefined, {
+          supportDatasets: [badSup],
+        });
+        return false;
+      } catch (e) {
+        return e instanceof Error && expectedPattern.test(e.message);
+      }
+    };
+
+    const synB: DatasetRecord = {
+      ...dsValidB,
+      id: 'syn_b',
+      quality: { ...dsValidB.quality, syntheticOrContaminated: true },
+    };
+    const noFundB: DatasetRecord = {
+      ...dsValidB,
+      id: 'nofund_b',
+      funding: dsValidB.funding.slice(0, 10),
+      quality: auditDataQuality(dsValidB.candles, dsValidB.funding.slice(0, 10), '4h', 'OKX API Pública', 'sha_nof', 0, 0, {
+        syntheticOrContaminated: false,
+      }),
+    };
+    const tf1hB: DatasetRecord = {
+      ...dsValidB,
+      id: 'tf1h_b',
+      timeframe: '1h',
+    };
+    const diffSrcB: DatasetRecord = {
+      ...dsValidB,
+      id: 'src_b',
+      quality: { ...dsValidB.quality, source: 'CSV/JSON Importado' },
+    };
+    const legacyTsB: DatasetRecord = {
+      ...dsValidB,
+      id: 'legts_b',
+      quality: { ...dsValidB.quality, source: 'OKX API Pública', timestampConvention: undefined },
+    };
+
+    const okSyn = expectThrows(synB, /sintético|contaminado/i);
+    const okFund = expectThrows(noFundB, /funding/i);
+    const okTf = expectThrows(tf1hB, /temporalidad|timeframe/i);
+    const okSrc = expectThrows(diffSrcB, /origen/i);
+    const okTs = expectThrows(legacyTsB, /marcas de tiempo|cierre UTC/i);
+    const passed = okSyn && okFund && okTf && okSrc && okTs;
+
+    results.push({
+      id: 'pooled-wf-reject-invalid-supports',
+      name: 'WF apoyo 6: Rechazo estricto de apoyos sintéticos, funding incompleto, distinto TF/origen o timestamp heredado',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? 'Rechazados los 5 casos inválidos con error explícito sin degradar jamás funding a estimado.'
+        : `Fallo rechazo: syn=${okSyn}, fund=${okFund}, tf=${okTf}, src=${okSrc}, ts=${okTs}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 31. Short-history support asset (like SUI) excluded in early WF windows and joins when full history exists
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    // 5400 4h bars = 900 days -> wfCutoff = day 720 -> WF #1 (d2..d367), WF #2 (d92..d457), WF #3 (d182..d547)
+    const trigsA = new Set<number>();
+    for (let k = 0; k < 25; k++) trigsA.add(40 + k * 140);
+    const trigsB = new Set<number>();
+    for (let k = 0; k < 90; k++) trigsB.add(30 + k * 35);
+
+    const dsA = makeControlled4hPoolAsset('sh_a', 'BTC-USDT-SWAP', 5400, startSec, trigsA, 99.5);
+    const dsB = makeControlled4hPoolAsset('sh_b', 'ETH-USDT-SWAP', 5400, startSec, trigsB, 98.5);
+
+    // SUI starts at day 150 (= bar 900 -> startSec + 150*86400), covering WF #3 [182..547] + warmup (~2d)
+    const suiOffsetSec = startSec + 150 * 86400;
+    const suiTrigs = new Set<number>();
+    for (let k = 0; k < 35; k++) suiTrigs.add(40 + k * 45);
+    const dsSui = makeControlled4hPoolAsset('sh_sui', 'SUI-USDT-SWAP', 4500, suiOffsetSec, suiTrigs, 98.5);
+
+    const run = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB.id, dsSui.id]), 1, undefined, {
+      supportDatasets: [dsB, dsSui],
+    });
+
+    const w1Sui = run.walkForwardWindows[0]?.poolContributions?.find((c) => c.datasetId === dsSui.id);
+    const w2Sui = run.walkForwardWindows[1]?.poolContributions?.find((c) => c.datasetId === dsSui.id);
+    const w3Sui = run.walkForwardWindows[2]?.poolContributions?.find((c) => c.datasetId === dsSui.id);
+
+    const passed =
+      run.walkForwardWindows.length >= 3 &&
+      w1Sui?.participated === false &&
+      w1Sui?.trainTrades === 0 &&
+      w2Sui?.participated === false &&
+      w2Sui?.trainTrades === 0 &&
+      w3Sui?.participated === true &&
+      (w3Sui?.trainTrades ?? 0) > 0;
+
+    results.push({
+      id: 'pooled-wf-short-history-sui-participation',
+      name: 'WF apoyo 7: Activo de apoyo con historia corta (tipo SUI) se excluye al principio y entra al cubrir ventana',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? `SUI excluido en WF #1/#2 por historia previa insuficiente y activo en WF #3 con ${w3Sui?.trainTrades} ops de ajuste.`
+        : `Fallo historia corta: windows=${run.walkForwardWindows.length}, w1=${JSON.stringify(w1Sui)}, w2=${JSON.stringify(w2Sui)}, w3=${JSON.stringify(w3Sui)}`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
+  // 32. Final 6m holdout isolation: altering support asset inside final 6m tail causes zero change to final holdout test
+  {
+    const t0 = performance.now();
+    const startSec = Math.floor(new Date('2024-01-01T00:00:00Z').getTime() / 1000);
+    const strat = makePooledTestCustomStrat();
+    const trigsA = new Set<number>();
+    for (let k = 0; k < 20; k++) trigsA.add(40 + k * 150);
+    // Add deterministic trades for A strictly inside final 6m holdout (bars 3300..4200 out of 4320)
+    trigsA.add(3400);
+    trigsA.add(3500);
+    trigsA.add(3600);
+
+    const trigsB = new Set<number>();
+    for (let k = 0; k < 80; k++) trigsB.add(30 + k * 34);
+
+    const dsA = makeControlled4hPoolAsset('hold_a', 'BTC-USDT-SWAP', 4320, startSec, trigsA, 99.5);
+    const dsB1 = makeControlled4hPoolAsset('hold_b', 'ETH-USDT-SWAP', 4320, startSec, trigsB, 98.5);
+    const run1 = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB1.id]), 1, undefined, {
+      supportDatasets: [dsB1],
+    });
+
+    const wfCutoffTime = dsA.candles[dsA.candles.length - 1].time - 180 * 86400;
+    const barsB2 = dsB1.candles.map((b, idx) =>
+      b.time > wfCutoffTime
+        ? { ...b, open: 100, high: 300, low: 1, close: idx % 2 === 0 ? 290 : 2 }
+        : b
+    );
+    const dsB2: DatasetRecord = {
+      ...dsB1,
+      candles: barsB2,
+      quality: auditDataQuality(barsB2, dsB1.funding, '4h', 'OKX API Pública', 'sha_hold_b2', 0, 0, {
+        syntheticOrContaminated: false,
+      }),
+    };
+    const run2 = executeBacktestPipeline(dsA, makePooledBaseCfg(dsA, strat, [dsB2.id]), 2, undefined, {
+      supportDatasets: [dsB2],
+    });
+
+    const passed =
+      run1.metrics.finalTestTrades === 3 &&
+      run1.metrics.finalTestExpectancyR !== null &&
+      run1.metrics.finalTestExpectancyR === run2.metrics.finalTestExpectancyR &&
+      run1.metrics.finalTestTrades === run2.metrics.finalTestTrades &&
+      run1.verdict === run2.verdict &&
+      JSON.stringify(run1.walkForwardWindows) === JSON.stringify(run2.walkForwardWindows);
+
+    results.push({
+      id: 'pooled-wf-final-6m-holdout-isolation',
+      name: 'WF apoyo 8: Alterar el activo de apoyo en los últimos 6m no altera selección previa ni prueba final de A',
+      category: 'Walk-Forward',
+      passed,
+      detail: passed
+        ? `Prueba final 6m de A idéntica (${run1.metrics.finalTestTrades} ops, E=${run1.metrics.finalTestExpectancyR?.toFixed(3)}R) pese a mutar el activo de apoyo en el tramo final.`
+        : `Fallo aislamiento 6m: r1=(${run1.metrics.finalTestTrades}, ${run1.metrics.finalTestExpectancyR}), r2=(${run2.metrics.finalTestTrades}, ${run2.metrics.finalTestExpectancyR})`,
+      durationMs: Math.round(performance.now() - t0),
+    });
+  }
+
   return results;
 }

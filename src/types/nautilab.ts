@@ -192,6 +192,13 @@ export interface TitanProposal {
   lastRunId?: string;
 }
 
+export interface SupportAssetRef {
+  datasetId: string;
+  market: string;
+  sha256: string;
+  timeframe: BaseTimeframe;
+}
+
 export interface TitanBacktestResultPayload {
   id: string;
   proposalId?: string;
@@ -214,6 +221,8 @@ export interface TitanBacktestResultPayload {
   stabilityPassRatio?: number;
   criteriaPassedCount?: number;
   equitySummary?: Array<{ time: number; equity: number; drawdownPct: number }>;
+  selectionMode?: 'single' | 'pooled';
+  supportAssets?: SupportAssetRef[];
   dataHash: string;
   dataSource?: string;
   engineVersion?: string;
@@ -274,6 +283,7 @@ export interface VerdictThresholds {
 
 export interface BacktestRequestConfig {
   datasetId: string;
+  supportDatasetIds?: string[];
   market: string;
   strategy: StrategyCode;
   strategyVersion: string; // e.g. 'v1', 'v2' — locks final 6m test per version
@@ -339,6 +349,13 @@ export interface WalkForwardWindow {
   testNetUsdt: number;
   positive: boolean;
   noSelection?: boolean;
+  poolContributions?: Array<{
+    datasetId: string;
+    symbol: string;
+    trainTrades: number;
+    participated?: boolean;
+    exclusionReason?: string;
+  }>;
 }
 
 export interface StabilityCell {
@@ -478,6 +495,8 @@ export interface BacktestRun {
   estimatedFundingInOos?: number;
   windowShiftWarning?: string;
   finalTestContaminated?: boolean;
+  selectionMode?: 'single' | 'pooled';
+  supportAssets?: SupportAssetRef[];
   durationMs: number;
 }
 

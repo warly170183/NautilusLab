@@ -128,38 +128,80 @@ function trainSingleSeedHmm(scaledRows: number[][], seed: number, maxIter = 18):
 
   let lastLogLik = -Infinity;
 
+  // Preallocate flat typed buffers reused across EM iterations (zero per-bar heap allocations)
+  const alpha = new Float64Array(T * NUM_STATES);
+  const beta = new Float64Array(T * NUM_STATES);
+  const emit = new Float64Array(T * NUM_STATES);
+  const scale = new Float64Array(T);
+  const gammaSum = new Float64Array(NUM_STATES);
+  const newMeanNum = new Float64Array(NUM_STATES * NUM_FEATURES);
+  const newVarNum = new Float64Array(NUM_STATES * NUM_FEATURES);
+  const transNum = new Float64Array(NUM_STATES * NUM_STATES);
+  const transDen = new Float64Array(NUM_STATES);
+  const g = new Float64Array(NUM_STATES);
+  const xi = new Float64Array(NUM_STATES * NUM_STATES);
+  const safeVar = new Float64Array(NUM_STATES * NUM_FEATURES);
+  const logTwoPiVar = new Float64Array(NUM_STATES * NUM_FEATURES);
+  const flatTrans = new Float64Array(NUM_STATES * NUM_STATES);
+
   for (let iter = 0; iter < maxIter; iter++) {
-    // Forward pass (scaled)
-    const alpha: number[][] = Array.from({ length: T }, () => new Array(NUM_STATES).fill(0));
-    const scale: number[] = new Array(T).fill(1);
-    const emit: number[][] = Array.from({ length: T }, () => new Array(NUM_STATES).fill(0));
+    for (let k = 0; k < NUM_STATES; k++) {
+      const kBaseF = k * NUM_FEATURES;
+      const vk = vars[k];
+      for (let f = 0; f < NUM_FEATURES; f++) {
+        const v = Math.max(1e-4, vk[f]);
+        safeVar[kBaseF + f] = v;
+        logTwoPiVar[kBaseF + f] = Math.log(2 * Math.PI * v);
+      }
+      const kBaseS = k * NUM_STATES;
+      const tk = trans[k];
+      for (let j = 0; j < NUM_STATES; j++) {
+        flatTrans[kBaseS + j] = tk[j];
+      }
+    }
 
     for (let t = 0; t < T; t++) {
+      const row = scaledRows[t];
+      const tBase = t * NUM_STATES;
       for (let k = 0; k < NUM_STATES; k++) {
-        emit[t][k] = Math.max(1e-18, gaussianDiagLikelihood(scaledRows[t], means[k], vars[k]));
+        const mk = means[k];
+        const kBaseF = k * NUM_FEATURES;
+        let logP = 0;
+        for (let f = 0; f < NUM_FEATURES; f++) {
+          const v = safeVar[kBaseF + f];
+          const diff = row[f] - mk[f];
+          logP += -0.5 * (logTwoPiVar[kBaseF + f] + (diff * diff) / v);
+        }
+        emit[tBase + k] = Math.max(1e-18, Math.exp(Math.max(-45, logP)));
       }
     }
 
     let c0 = 0;
     for (let k = 0; k < NUM_STATES; k++) {
-      alpha[0][k] = pi[k] * emit[0][k];
-      c0 += alpha[0][k];
+      const a = pi[k] * emit[k];
+      alpha[k] = a;
+      c0 += a;
     }
-    scale[0] = c0 > 0 ? 1 / c0 : 1;
-    for (let k = 0; k < NUM_STATES; k++) alpha[0][k] *= scale[0];
+    const s0 = c0 > 0 ? 1 / c0 : 1;
+    scale[0] = s0;
+    for (let k = 0; k < NUM_STATES; k++) alpha[k] *= s0;
 
     for (let t = 1; t < T; t++) {
+      const prevBase = (t - 1) * NUM_STATES;
+      const curBase = t * NUM_STATES;
       let ct = 0;
       for (let j = 0; j < NUM_STATES; j++) {
         let sum = 0;
         for (let i = 0; i < NUM_STATES; i++) {
-          sum += alpha[t - 1][i] * trans[i][j];
+          sum += alpha[prevBase + i] * flatTrans[i * NUM_STATES + j];
         }
-        alpha[t][j] = sum * emit[t][j];
-        ct += alpha[t][j];
+        const a = sum * emit[curBase + j];
+        alpha[curBase + j] = a;
+        ct += a;
       }
-      scale[t] = ct > 0 ? 1 / ct : 1;
-      for (let j = 0; j < NUM_STATES; j++) alpha[t][j] *= scale[t];
+      const st = ct > 0 ? 1 / ct : 1;
+      scale[t] = st;
+      for (let j = 0; j < NUM_STATES; j++) alpha[curBase + j] *= st;
     }
 
     let logLik = 0;
@@ -168,61 +210,68 @@ function trainSingleSeedHmm(scaledRows: number[][], seed: number, maxIter = 18):
     }
 
     // Backward pass (ONLY inside historical training window!)
-    const beta: number[][] = Array.from({ length: T }, () => new Array(NUM_STATES).fill(0));
-    for (let k = 0; k < NUM_STATES; k++) beta[T - 1][k] = scale[T - 1];
+    const lastBase = (T - 1) * NUM_STATES;
+    const lastScale = scale[T - 1];
+    for (let k = 0; k < NUM_STATES; k++) beta[lastBase + k] = lastScale;
     for (let t = T - 2; t >= 0; t--) {
+      const curBase = t * NUM_STATES;
+      const nextBase = (t + 1) * NUM_STATES;
+      const st = scale[t];
       for (let i = 0; i < NUM_STATES; i++) {
+        const iBase = i * NUM_STATES;
         let sum = 0;
         for (let j = 0; j < NUM_STATES; j++) {
-          sum += trans[i][j] * emit[t + 1][j] * beta[t + 1][j];
+          sum += flatTrans[iBase + j] * emit[nextBase + j] * beta[nextBase + j];
         }
-        beta[t][i] = sum * scale[t];
+        beta[curBase + i] = sum * st;
       }
     }
 
     // Gamma & Xi accumulation
-    const gammaSum = new Array(NUM_STATES).fill(0);
-    const newMeanNum: number[][] = Array.from({ length: NUM_STATES }, () => [0, 0, 0]);
-    const newVarNum: number[][] = Array.from({ length: NUM_STATES }, () => [0, 0, 0]);
-    const transNum: number[][] = Array.from({ length: NUM_STATES }, () =>
-      new Array(NUM_STATES).fill(0)
-    );
-    const transDen = new Array(NUM_STATES).fill(0);
+    gammaSum.fill(0);
+    newMeanNum.fill(0);
+    newVarNum.fill(0);
+    transNum.fill(0);
+    transDen.fill(0);
 
     for (let t = 0; t < T; t++) {
+      const curBase = t * NUM_STATES;
+      const row = scaledRows[t];
       let norm = 0;
-      const g = new Array(NUM_STATES);
       for (let k = 0; k < NUM_STATES; k++) {
-        g[k] = alpha[t][k] * beta[t][k];
-        norm += g[k];
+        const gk = alpha[curBase + k] * beta[curBase + k];
+        g[k] = gk;
+        norm += gk;
       }
       if (norm <= 0) norm = 1;
       for (let k = 0; k < NUM_STATES; k++) {
         const gk = g[k] / norm;
         if (t === 0) pi[k] = Math.max(1e-4, gk);
         gammaSum[k] += gk;
+        const kBaseF = k * NUM_FEATURES;
         for (let f = 0; f < NUM_FEATURES; f++) {
-          newMeanNum[k][f] += gk * scaledRows[t][f];
+          newMeanNum[kBaseF + f] += gk * row[f];
         }
       }
 
       if (t < T - 1) {
+        const nextBase = (t + 1) * NUM_STATES;
         let xiNorm = 0;
-        const xi: number[][] = Array.from({ length: NUM_STATES }, () =>
-          new Array(NUM_STATES).fill(0)
-        );
         for (let i = 0; i < NUM_STATES; i++) {
+          const iBase = i * NUM_STATES;
+          const ai = alpha[curBase + i];
           for (let j = 0; j < NUM_STATES; j++) {
-            const v = alpha[t][i] * trans[i][j] * emit[t + 1][j] * beta[t + 1][j];
-            xi[i][j] = v;
+            const v = ai * flatTrans[iBase + j] * emit[nextBase + j] * beta[nextBase + j];
+            xi[iBase + j] = v;
             xiNorm += v;
           }
         }
         if (xiNorm > 0) {
           for (let i = 0; i < NUM_STATES; i++) {
+            const iBase = i * NUM_STATES;
             for (let j = 0; j < NUM_STATES; j++) {
-              const val = xi[i][j] / xiNorm;
-              transNum[i][j] += val;
+              const val = xi[iBase + j] / xiNorm;
+              transNum[iBase + j] += val;
               transDen[i] += val;
             }
           }
@@ -235,37 +284,44 @@ function trainSingleSeedHmm(scaledRows: number[][], seed: number, maxIter = 18):
 
     for (let k = 0; k < NUM_STATES; k++) {
       const denom = Math.max(1e-6, gammaSum[k]);
+      const kBaseF = k * NUM_FEATURES;
       for (let f = 0; f < NUM_FEATURES; f++) {
-        means[k][f] = newMeanNum[k][f] / denom;
+        means[k][f] = newMeanNum[kBaseF + f] / denom;
       }
     }
 
     // Recompute variances
     for (let t = 0; t < T; t++) {
+      const curBase = t * NUM_STATES;
+      const row = scaledRows[t];
       let norm = 0;
-      const g = new Array(NUM_STATES);
       for (let k = 0; k < NUM_STATES; k++) {
-        g[k] = alpha[t][k] * beta[t][k];
-        norm += g[k];
+        const gk = alpha[curBase + k] * beta[curBase + k];
+        g[k] = gk;
+        norm += gk;
       }
       if (norm <= 0) norm = 1;
       for (let k = 0; k < NUM_STATES; k++) {
         const gk = g[k] / norm;
+        const mk = means[k];
+        const kBaseF = k * NUM_FEATURES;
         for (let f = 0; f < NUM_FEATURES; f++) {
-          const d = scaledRows[t][f] - means[k][f];
-          newVarNum[k][f] += gk * d * d;
+          const d = row[f] - mk[f];
+          newVarNum[kBaseF + f] += gk * d * d;
         }
       }
     }
 
     for (let k = 0; k < NUM_STATES; k++) {
       const denom = Math.max(1e-6, gammaSum[k]);
+      const kBaseF = k * NUM_FEATURES;
       for (let f = 0; f < NUM_FEATURES; f++) {
-        vars[k][f] = Math.max(0.05, newVarNum[k][f] / denom);
+        vars[k][f] = Math.max(0.05, newVarNum[kBaseF + f] / denom);
       }
       const td = Math.max(1e-6, transDen[k]);
+      const kBaseS = k * NUM_STATES;
       for (let j = 0; j < NUM_STATES; j++) {
-        trans[k][j] = Math.max(1e-4, transNum[k][j] / td);
+        trans[k][j] = Math.max(1e-4, transNum[kBaseS + j] / td);
       }
       const rowSum = trans[k].reduce((a, b) => a + b, 0);
       for (let j = 0; j < NUM_STATES; j++) trans[k][j] /= rowSum;

@@ -4,6 +4,7 @@ import type { BacktestRequestConfig, DatasetRecord } from '../types/nautilab';
 export interface WorkerRequestMessage {
   type: 'START';
   dataset: DatasetRecord;
+  supportDatasets?: DatasetRecord[];
   config: BacktestRequestConfig;
   attemptNumber: number;
   priorRuns?: PriorRunHoldoutRef[];
@@ -27,7 +28,7 @@ self.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         const resp: WorkerResponseMessage = { type: 'PROGRESS', pct, stage };
         self.postMessage(resp);
       },
-      { priorRuns: msg.priorRuns }
+      { priorRuns: msg.priorRuns, supportDatasets: msg.supportDatasets }
     );
     const done: WorkerResponseMessage = { type: 'DONE', run };
     self.postMessage(done);

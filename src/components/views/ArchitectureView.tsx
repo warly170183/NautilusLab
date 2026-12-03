@@ -1274,9 +1274,9 @@ export function ArchitectureView({ dark, onNavigate }: Props) {
             })}
 
             <div className="pt-1 text-xs text-slate-600 dark:text-slate-400">
-              {selectedWfWin === 1 && 'WF #1 selecciona los parámetros óptimos en los primeros 12 meses (rejilla máx. 25 combinaciones con >= 50 ops) y evalúa sin reajustar los siguientes 3 meses.'}
-              {selectedWfWin === 2 && 'WF #2 avanza 3 meses hacia delante para verificar si la ventaja estadística persiste al cambiar las condiciones de mercado.'}
-              {selectedWfWin === 3 && 'WF #3 cierra la evaluación previa al tramo final; los últimos 6 meses solo se ejecutan una vez por versión de estrategia (v1, v2...) para impedir sobreajuste.'}
+              {selectedWfWin === 1 && 'WF #1 selecciona los parámetros óptimos en los primeros 12 meses (rejilla máx. 25 combinaciones con >= 50 ops) y evalúa sin reajustar los siguientes 3 meses. Si activas «Activos de apoyo», solo sus operaciones de ajuste anteriores a trainEnd se agrupan para superar el mínimo de 50 ops.'}
+              {selectedWfWin === 2 && 'WF #2 avanza 3 meses hacia delante para verificar si la ventaja estadística persiste al cambiar las condiciones de mercado; cualquier activo de apoyo con historia más corta queda excluido hasta cubrir warmup y ventana completa.'}
+              {selectedWfWin === 3 && 'WF #3 cierra la evaluación previa al tramo final; ninguna operación de un activo de apoyo entra en OOS, bootstrap, referencia aleatoria ni holdout final de 6 meses (exclusivo del activo evaluado por versión v1, v2...).'}
             </div>
           </div>
         </div>

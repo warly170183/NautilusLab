@@ -26,8 +26,11 @@ import type {
 } from '../types/nautilab';
 import {
   auditFundingCoverage,
+  isLegacyOpenTimestampImport,
   isSyntheticOrContaminatedDataset,
+  sha256HexSync,
   timeframeToSeconds,
+  type FundingCoverageAudit,
 } from '../data/dataIntegrity';
 import { HMM_MIN_WARMUP_HOURS, runCausalHmmFilter, verifyHmmNoLookahead } from './hmm';
 import { resolveCausalSeriesForTf } from './indicators';
@@ -61,6 +64,165 @@ export interface PriorRunHoldoutRef {
 export interface ExecutePipelineOptions {
   priorRuns?: PriorRunHoldoutRef[];
   hmmTimelineOverride?: HmmTimelinePoint[];
+  supportDatasets?: DatasetRecord[];
+}
+
+export interface ValidatedSupportAsset {
+  dataset: DatasetRecord;
+  sortedFunding: FundingPoint[];
+  periodBars: Candle[];
+  periodFundingAudit: FundingCoverageAudit;
+}
+
+export function validateSupportDatasets(
+  evaluatedDataset: DatasetRecord,
+  config: BacktestRequestConfig,
+  candidateSupports: DatasetRecord[] | undefined,
+  startTs: number,
+  endTs: number
+): ValidatedSupportAsset[] {
+  const rawIds = config.supportDatasetIds;
+  if (!rawIds || rawIds.length === 0) return [];
+
+  const uniqueIds: string[] = [];
+  for (const id of rawIds) {
+    if (!id || id === evaluatedDataset.id) continue;
+    if (!uniqueIds.includes(id)) uniqueIds.push(id);
+  }
+  if (uniqueIds.length === 0) return [];
+
+  const byId = new Map<string, DatasetRecord>();
+  for (const ds of candidateSupports ?? []) {
+    byId.set(ds.id, ds);
+  }
+
+  const evalOrigin = evaluatedDataset.quality?.source;
+  const evalTsConv = evaluatedDataset.quality?.timestampConvention ?? 'close_v2';
+  const validated: ValidatedSupportAsset[] = [];
+
+  for (const id of uniqueIds) {
+    const sup = byId.get(id);
+    if (!sup) {
+      throw new Error(
+        `Activo de apoyo no encontrado en el catálogo local (${id}). Descárgalo o vuelve a seleccionarlo antes de ejecutar.`
+      );
+    }
+    if (isSyntheticOrContaminatedDataset(sup)) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): contiene datos sintéticos o contaminados.`
+      );
+    }
+    if (sup.timeframe !== evaluatedDataset.timeframe) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): temporalidad ${sup.timeframe} distinta del activo evaluado (${evaluatedDataset.timeframe}).`
+      );
+    }
+    if (sup.quality?.source !== evalOrigin) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): origen "${sup.quality?.source ?? 'desconocido'}" distinto del activo evaluado ("${evalOrigin ?? 'desconocido'}").`
+      );
+    }
+    if (
+      isLegacyOpenTimestampImport(sup) ||
+      (sup.quality?.timestampConvention ?? null) !== evalTsConv
+    ) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): convención de marcas de tiempo incompatible o importación heredada sin hora de cierre UTC (${sup.quality?.timestampConvention ?? 'sin formato'}).`
+      );
+    }
+    if ((sup.quality?.incoherentBars ?? 0) > 0) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): contiene ${sup.quality.incoherentBars} velas incoherentes.`
+      );
+    }
+    if (sup.quality?.fundingBlocked) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): funding bloqueado o incompleto (${sup.quality.blockReason || 'no se degrada a estimado'}).`
+      );
+    }
+
+    const supCompat = checkTimeframeCompatibility(
+      sup.timeframe,
+      config.strategy,
+      config.customStrategy,
+      config.costs.useHmmFilter
+    );
+    if (!supCompat.ok) {
+      throw new Error(`Activo de apoyo rechazado (${sup.market}): ${supCompat.reason}`);
+    }
+
+    if (sup.candles.length < 2) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): no contiene velas cerradas suficientes.`
+      );
+    }
+
+    const sortedFunding = [...sup.funding].sort((a, b) => a.time - b.time);
+    const periodBars = sup.candles.filter((c) => c.time >= startTs && c.time <= endTs);
+    const barsForAudit = periodBars.length >= 2 ? periodBars : sup.candles;
+    const periodFundingAudit = auditFundingCoverage(barsForAudit, sortedFunding);
+    if (periodFundingAudit.fundingBlocked) {
+      throw new Error(
+        `Activo de apoyo rechazado (${sup.market}): ${
+          periodFundingAudit.blockReason ||
+          'funding histórico incompleto en el periodo (nunca se degrada a estimado).'
+        }`
+      );
+    }
+
+    validated.push({
+      dataset: sup,
+      sortedFunding,
+      periodBars,
+      periodFundingAudit,
+    });
+  }
+
+  return validated;
+}
+
+export function isSupportAssetEligibleForWindow(
+  supWfBars: Candle[],
+  trainStart: number,
+  trainEnd: number,
+  maxWarmupSec: number,
+  baseTfSec: number
+): { eligible: boolean; trainStartIdx: number; trainEndIdx: number; reason?: string } {
+  if (supWfBars.length < 120) {
+    return {
+      eligible: false,
+      trainStartIdx: 0,
+      trainEndIdx: 0,
+      reason: 'Sin velas suficientes antes de los 6m finales',
+    };
+  }
+  if (supWfBars[0].time > trainStart - maxWarmupSec) {
+    return {
+      eligible: false,
+      trainStartIdx: 0,
+      trainEndIdx: 0,
+      reason: 'Historia previa causal insuficiente al inicio de la ventana',
+    };
+  }
+  if (supWfBars[supWfBars.length - 1].time < trainEnd - Math.max(baseTfSec, 86400)) {
+    return {
+      eligible: false,
+      trainStartIdx: 0,
+      trainEndIdx: 0,
+      reason: 'Sin cobertura hasta el cierre de la ventana',
+    };
+  }
+  const trainStartIdx = lowerBoundTime(supWfBars, trainStart);
+  const trainEndIdx = lowerBoundTime(supWfBars, trainEnd);
+  if (trainEndIdx - trainStartIdx < 120) {
+    return {
+      eligible: false,
+      trainStartIdx,
+      trainEndIdx,
+      reason: 'Menos de 120 velas en el tramo de ajuste',
+    };
+  }
+  return { eligible: true, trainStartIdx, trainEndIdx };
 }
 
 function mulberry32(seed: number): () => number {
@@ -203,6 +365,7 @@ export interface SimOptions {
   evalStartTime?: number;
   evalEndTime?: number;
   initialBalance?: number;
+  skipEquityCurve?: boolean;
 }
 
 export interface SimOutput {
@@ -248,6 +411,7 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
     evalStartTime,
     evalEndTime,
     initialBalance,
+    skipEquityCurve = false,
   } = opts;
 
   const baseTfSec = timeframeToSeconds(baseTimeframe);
@@ -258,7 +422,14 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
       ? Math.max(opts.warmupBars ?? 0, lowerBoundTime(bars, evalStartTime))
       : Math.min(endIdx, opts.warmupBars ?? defaultWarmup);
 
-  const sortedFunding = [...funding].sort((a, b) => a.time - b.time);
+  let isFundingSorted = true;
+  for (let fi = 1; fi < funding.length; fi++) {
+    if (funding[fi].time < funding[fi - 1].time) {
+      isFundingSorted = false;
+      break;
+    }
+  }
+  const sortedFunding = isFundingSorted ? funding : [...funding].sort((a, b) => a.time - b.time);
 
   const costs = config.costs;
   const slipRatio = ((slippageBpsOverride ?? costs.slippageBps) || 0) / 10000;
@@ -284,7 +455,7 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
   let timeInMarketBars = 0;
   let evaluatedBars = 0;
 
-  let currentDayKey = '';
+  let currentDayKey = -1;
   let dayStartEquity = balance;
   let consecutiveLosses = 0;
 
@@ -340,7 +511,7 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
     const bar = bars[i];
     evaluatedBars++;
 
-    const dayKey = new Date(bar.time * 1000).toISOString().slice(0, 10);
+    const dayKey = Math.floor(bar.time / 86400);
     if (dayKey !== currentDayKey) {
       currentDayKey = dayKey;
       dayStartEquity = balance;
@@ -764,26 +935,28 @@ export function simulateSingleRun(opts: SimOptions): SimOutput {
       }
     }
 
-    // 4. Mark-to-market equity point
-    let unrealized = 0;
-    if (openPos) {
-      unrealized =
-        openPos.side === 'long'
-          ? (bar.close - openPos.entryPrice) * openPos.contracts * ctVal
-          : (openPos.entryPrice - bar.close) * openPos.contracts * ctVal;
-    }
-    const equity = Math.max(0, balance + unrealized);
-    if (equity > peakEquity) peakEquity = equity;
-    const drawdownPct = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
-    const buyHoldEquity = startingBalance * (bar.close / firstRefClose);
+    if (!skipEquityCurve) {
+      // 4. Mark-to-market equity point
+      let unrealized = 0;
+      if (openPos) {
+        unrealized =
+          openPos.side === 'long'
+            ? (bar.close - openPos.entryPrice) * openPos.contracts * ctVal
+            : (openPos.entryPrice - bar.close) * openPos.contracts * ctVal;
+      }
+      const equity = Math.max(0, balance + unrealized);
+      if (equity > peakEquity) peakEquity = equity;
+      const drawdownPct = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
+      const buyHoldEquity = startingBalance * (bar.close / firstRefClose);
 
-    equityCurve.push({
-      time: bar.time,
-      balance,
-      equity,
-      drawdownPct,
-      buyHoldEquity,
-    });
+      equityCurve.push({
+        time: bar.time,
+        balance,
+        equity,
+        drawdownPct,
+        buyHoldEquity,
+      });
+    }
   }
 
   // Close remaining open position at end of period (last bar close inside [startIdx, endIdx))
@@ -1214,11 +1387,30 @@ function buildRejectionSummary(
   };
 }
 
+function getIndicatorContextSignature(
+  strategy: StrategyCode,
+  customStrategy: CustomStrategyDefinition | undefined,
+  params: Record<string, number>
+): string {
+  if (customStrategy) return 'custom';
+  if (strategy === 'EMA') {
+    return `EMA:${Math.round(params.emaFast ?? 20)}:${Math.round(params.emaSlow ?? 50)}`;
+  }
+  if (strategy === 'ST') {
+    return `ST:${Math.round(params.atrPeriod ?? 10)}:${params.multiplier ?? 3.0}:${Math.round(params.dailyEma ?? 50)}`;
+  }
+  if (strategy === 'KC') {
+    return `KC:${params.keltnerMult ?? 2.0}`;
+  }
+  return String(strategy);
+}
+
 function resolveHmmSeries(
   baseBars: Candle[],
   baseTimeframe: BaseTimeframe,
   config: BacktestRequestConfig,
-  hmmOverride?: HmmTimelinePoint[]
+  hmmOverride?: HmmTimelinePoint[],
+  skipLookaheadVerify = false
 ): {
   timeline: HmmTimelinePoint[];
   idxAtBase: number[];
@@ -1260,7 +1452,7 @@ function resolveHmmSeries(
     timeline: hmmRes.timeline,
     idxAtBase: agg1h.closedIndexAtBase,
     indistinguishableWarning: hmmRes.indistinguishableStatesWarning,
-    lookaheadPassed: verifyHmmNoLookahead(agg1h.bars, config.seed),
+    lookaheadPassed: skipLookaheadVerify ? true : verifyHmmNoLookahead(agg1h.bars, config.seed),
   };
 }
 
@@ -1359,6 +1551,7 @@ export function evaluateStability3x3(
         evalStartTime,
         evalEndTime,
         sampleLabel: 'prueba',
+        skipEquityCurve: true,
       });
 
       const exp =
@@ -1448,6 +1641,14 @@ export function executeBacktestPipeline(
         'Backtest bloqueado: falta funding en el periodo seleccionado; nunca se rellena con ceros.'
     );
   }
+
+  const validatedSupports = validateSupportDatasets(
+    dataset,
+    config,
+    options?.supportDatasets,
+    startTs,
+    endTs
+  );
 
   onProgress?.(12, 'Preparando series causales y filtro HMM sobre todo el rango');
 
@@ -1797,6 +1998,7 @@ export function executeBacktestPipeline(
       syntheticData: false,
       estimatedFundingInPeriod: periodFundingAudit.estimatedFundingPoints,
       estimatedFundingInOos: 0,
+      selectionMode: 'single',
       durationMs: Math.round(performance.now() - t0),
     };
   }
@@ -1804,6 +2006,7 @@ export function executeBacktestPipeline(
   // ---------- MODE: WALK-FORWARD (Strict OOS separation, no holdout leak) ----------
   onProgress?.(52, 'Aislamiento previo al tramo final 6m y construcción de contextos WF');
 
+  const isPooled = validatedSupports.length > 0;
   const wfBars = bars.filter((b) => b.time <= wfCutoffTime);
   const wfHmm =
     wfBars.length >= 60
@@ -1811,22 +2014,87 @@ export function executeBacktestPipeline(
       : { timeline: [], idxAtBase: [], indistinguishableWarning: false, lookaheadPassed: true };
 
   // Build strategy contexts strictly on wfBars (ZERO bars after wfCutoffTime!)
-  const wfBaseCtx =
-    wfBars.length > 0
-      ? buildStrategyContext(
-          wfBars,
-          config.strategy,
-          config.params,
-          config.customStrategy,
-          baseTimeframe
-        )
-      : fullCtx;
+  // In single-asset mode, preserve exact precomputed comboContexts array;
+  // in pooled mode, build contexts lazily per asset & window to bound peak memory cleanly.
+  const comboContexts = !isPooled
+    ? gridCombos.map((combo) =>
+        wfBars.length > 0
+          ? buildStrategyContext(wfBars, config.strategy, combo, config.customStrategy, baseTimeframe)
+          : fullCtx
+      )
+    : [];
 
-  const comboContexts = gridCombos.map((combo) =>
-    wfBars.length > 0
-      ? buildStrategyContext(wfBars, config.strategy, combo, config.customStrategy, baseTimeframe)
-      : fullCtx
-  );
+  // Group grid combos by indicator signature so contexts without indicator changes are shared within one asset slice
+  const signatureGroups: Array<{ sig: string; comboIndices: number[] }> = [];
+  if (isPooled) {
+    const groupMap = new Map<string, number[]>();
+    for (let cIdx = 0; cIdx < gridCombos.length; cIdx++) {
+      const sig = getIndicatorContextSignature(config.strategy, config.customStrategy, gridCombos[cIdx]);
+      const arr = groupMap.get(sig);
+      if (arr) arr.push(cIdx);
+      else groupMap.set(sig, [cIdx]);
+    }
+    for (const [sig, comboIndices] of groupMap.entries()) {
+      signatureGroups.push({ sig, comboIndices });
+    }
+  }
+
+  interface PooledAssetState {
+    datasetId: string;
+    symbol: string;
+    ctVal: number;
+    lotSize: number;
+    sortedFunding: FundingPoint[];
+    wfBars: Candle[];
+    wfHmm: {
+      timeline: HmmTimelinePoint[];
+      idxAtBase: number[];
+    };
+    isEvaluated: boolean;
+  }
+
+  const pooledSupportStates: PooledAssetState[] = [];
+  if (isPooled) {
+    for (let sIdx = 0; sIdx < validatedSupports.length; sIdx++) {
+      const sup = validatedSupports[sIdx];
+      onProgress?.(
+        54 + Math.round(((sIdx + 1) / Math.max(1, validatedSupports.length)) * 7),
+        `Preparando HMM causal para apoyo: ${sup.dataset.market} (${sIdx + 1}/${validatedSupports.length})`
+      );
+      const supWfBars = sup.periodBars.filter((b) => b.time <= wfCutoffTime);
+      const supWfHmm =
+        supWfBars.length >= 60
+          ? resolveHmmSeries(supWfBars, baseTimeframe, config, undefined, true)
+          : { timeline: [], idxAtBase: [], indistinguishableWarning: false, lookaheadPassed: true };
+      pooledSupportStates.push({
+        datasetId: sup.dataset.id,
+        symbol: sup.dataset.market,
+        ctVal: sup.dataset.spec.ctVal,
+        lotSize: sup.dataset.spec.lotSize,
+        sortedFunding: sup.sortedFunding,
+        wfBars: supWfBars,
+        wfHmm: {
+          timeline: supWfHmm.timeline,
+          idxAtBase: supWfHmm.idxAtBase,
+        },
+        isEvaluated: false,
+      });
+    }
+  }
+
+  const evaluatedPoolState: PooledAssetState = {
+    datasetId: dataset.id,
+    symbol: dataset.market,
+    ctVal: dataset.spec.ctVal,
+    lotSize: dataset.spec.lotSize,
+    sortedFunding,
+    wfBars,
+    wfHmm: {
+      timeline: wfHmm.timeline,
+      idxAtBase: wfHmm.idxAtBase,
+    },
+    isEvaluated: true,
+  };
 
   // Check 3x3 neighbor stability strictly on wfBars (no final 6m holdout!)
   onProgress?.(62, 'Evaluando estabilidad 3×3 sin los 6 meses finales');
@@ -1887,6 +2155,142 @@ export function executeBacktestPipeline(
     noSelection: boolean;
   }> = [];
 
+  const runPooledSelectionOnWindow = (
+    selStart: number,
+    selEnd: number,
+    stageLabel: string,
+    progressPct: number
+  ): {
+    bestComboIdx: number;
+    bestParams: Record<string, number>;
+    bestTrainExp: number;
+    bestTrainTrades: number;
+    maxAnyComboTrades: number;
+    poolContributions: WalkForwardWindow['poolContributions'];
+  } => {
+    const participating: PooledAssetState[] = [evaluatedPoolState];
+    const excludedContributions: NonNullable<WalkForwardWindow['poolContributions']> = [];
+
+    for (const sup of pooledSupportStates) {
+      const elig = isSupportAssetEligibleForWindow(
+        sup.wfBars,
+        selStart,
+        selEnd,
+        maxWarmupSec,
+        baseTfSec
+      );
+      if (elig.eligible) {
+        participating.push(sup);
+      } else {
+        excludedContributions.push({
+          datasetId: sup.datasetId,
+          symbol: sup.symbol,
+          trainTrades: 0,
+          participated: false,
+          exclusionReason: elig.reason,
+        });
+      }
+    }
+
+    const pooledTradesCount = new Array<number>(gridCombos.length).fill(0);
+    const pooledSumR = new Array<number>(gridCombos.length).fill(0);
+    const assetTradesByCombo = participating.map(() => new Array<number>(gridCombos.length).fill(0));
+
+    for (let aIdx = 0; aIdx < participating.length; aIdx++) {
+      const asset = participating[aIdx];
+      onProgress?.(
+        progressPct,
+        `${stageLabel} · ${asset.symbol} (${aIdx + 1}/${participating.length})`
+      );
+      // Physically slice strictly <= selEnd so zero bars after trainEnd can ever exist in context
+      const cutIdx = lowerBoundTime(asset.wfBars, selEnd);
+      const assetSlice = asset.wfBars.slice(0, cutIdx);
+      if (assetSlice.length < 120) continue;
+
+      for (const grp of signatureGroups) {
+        let assetCtx: PrecomputedStrategyContext | null = buildStrategyContext(
+          assetSlice,
+          config.strategy,
+          gridCombos[grp.comboIndices[0]],
+          config.customStrategy,
+          baseTimeframe
+        );
+        for (const cIdx of grp.comboIndices) {
+          const combo = gridCombos[cIdx];
+          const trSim = simulateSingleRun({
+            bars: assetSlice,
+            funding: asset.sortedFunding,
+            baseTimeframe,
+            ctVal: asset.ctVal,
+            lotSize: asset.lotSize,
+            strategy: config.strategy,
+            params: combo,
+            config,
+            useHmmOverride: config.costs.useHmmFilter,
+            hmmTimeline1h: asset.wfHmm.timeline,
+            idx1hAtBase: asset.wfHmm.idxAtBase,
+            precomputedCtx: assetCtx,
+            evalStartTime: selStart,
+            evalEndTime: selEnd,
+            sampleLabel: 'prueba',
+            skipEquityCurve: true,
+          });
+          const cnt = trSim.trades.length;
+          pooledTradesCount[cIdx] += cnt;
+          assetTradesByCombo[aIdx][cIdx] = cnt;
+          for (let tIdx = 0; tIdx < cnt; tIdx++) {
+            pooledSumR[cIdx] += trSim.trades[tIdx].rMultiple;
+          }
+        }
+        assetCtx = null;
+      }
+    }
+
+    let bestParams = { ...config.params };
+    let bestComboIdx = -1;
+    let bestTrainExp = -Infinity;
+    let bestTrainTrades = 0;
+    let maxAnyComboTrades = 0;
+
+    for (let cIdx = 0; cIdx < gridCombos.length; cIdx++) {
+      const totalN = pooledTradesCount[cIdx];
+      if (totalN > maxAnyComboTrades) {
+        maxAnyComboTrades = totalN;
+      }
+      if (totalN >= 50) {
+        const exp = pooledSumR[cIdx] / totalN;
+        if (exp > bestTrainExp) {
+          bestTrainExp = exp;
+          bestTrainTrades = totalN;
+          bestParams = gridCombos[cIdx];
+          bestComboIdx = cIdx;
+        }
+      }
+    }
+
+    const poolContributions: NonNullable<WalkForwardWindow['poolContributions']> = [
+      ...participating.map((asset, aIdx) => ({
+        datasetId: asset.datasetId,
+        symbol: asset.symbol,
+        trainTrades:
+          bestComboIdx !== -1
+            ? assetTradesByCombo[aIdx][bestComboIdx]
+            : Math.max(0, ...assetTradesByCombo[aIdx]),
+        participated: true,
+      })),
+      ...excludedContributions,
+    ];
+
+    return {
+      bestComboIdx,
+      bestParams,
+      bestTrainExp,
+      bestTrainTrades,
+      maxAnyComboTrades,
+      poolContributions,
+    };
+  };
+
   if (totalSpanDays >= 420 && wfBars.length > 0) {
     // 3.1: Enforce causal pre-window warmup before WF #1 begins trading
     const rawFirstTrainStart = wfBars[0].time;
@@ -1918,36 +2322,53 @@ export function executeBacktestPipeline(
         let bestTrainExp = -Infinity;
         let bestTrainTrades = 0;
         let maxAnyComboTrades = 0;
+        let poolContributions: WalkForwardWindow['poolContributions'];
 
-        for (let cIdx = 0; cIdx < gridCombos.length; cIdx++) {
-          const combo = gridCombos[cIdx];
-          const trSim = simulateSingleRun({
-            bars: wfBars,
-            funding: sortedFunding,
-            baseTimeframe,
-            ctVal: dataset.spec.ctVal,
-            lotSize: dataset.spec.lotSize,
-            strategy: config.strategy,
-            params: combo,
-            config,
-            useHmmOverride: config.costs.useHmmFilter,
-            hmmTimeline1h: wfHmm.timeline,
-            idx1hAtBase: wfHmm.idxAtBase,
-            precomputedCtx: comboContexts[cIdx],
-            evalStartTime: trainStart,
-            evalEndTime: trainEnd,
-            sampleLabel: 'prueba',
-          });
-          if (trSim.trades.length > maxAnyComboTrades) {
-            maxAnyComboTrades = trSim.trades.length;
-          }
-          if (trSim.trades.length >= 50) {
-            const exp = trSim.trades.reduce((s, t) => s + t.rMultiple, 0) / trSim.trades.length;
-            if (exp > bestTrainExp) {
-              bestTrainExp = exp;
-              bestTrainTrades = trSim.trades.length;
-              bestParams = combo;
-              bestComboIdx = cIdx;
+        if (isPooled) {
+          const pooledRes = runPooledSelectionOnWindow(
+            trainStart,
+            trainEnd,
+            `WF #${winIdx}`,
+            Math.min(82, 74 + Math.round(winIdx * 0.7))
+          );
+          bestParams = pooledRes.bestParams;
+          bestComboIdx = pooledRes.bestComboIdx;
+          bestTrainExp = pooledRes.bestTrainExp;
+          bestTrainTrades = pooledRes.bestTrainTrades;
+          maxAnyComboTrades = pooledRes.maxAnyComboTrades;
+          poolContributions = pooledRes.poolContributions;
+        } else {
+          for (let cIdx = 0; cIdx < gridCombos.length; cIdx++) {
+            const combo = gridCombos[cIdx];
+            const trSim = simulateSingleRun({
+              bars: wfBars,
+              funding: sortedFunding,
+              baseTimeframe,
+              ctVal: dataset.spec.ctVal,
+              lotSize: dataset.spec.lotSize,
+              strategy: config.strategy,
+              params: combo,
+              config,
+              useHmmOverride: config.costs.useHmmFilter,
+              hmmTimeline1h: wfHmm.timeline,
+              idx1hAtBase: wfHmm.idxAtBase,
+              precomputedCtx: comboContexts[cIdx],
+              evalStartTime: trainStart,
+              evalEndTime: trainEnd,
+              sampleLabel: 'prueba',
+              skipEquityCurve: true,
+            });
+            if (trSim.trades.length > maxAnyComboTrades) {
+              maxAnyComboTrades = trSim.trades.length;
+            }
+            if (trSim.trades.length >= 50) {
+              const exp = trSim.trades.reduce((s, t) => s + t.rMultiple, 0) / trSim.trades.length;
+              if (exp > bestTrainExp) {
+                bestTrainExp = exp;
+                bestTrainTrades = trSim.trades.length;
+                bestParams = combo;
+                bestComboIdx = cIdx;
+              }
             }
           }
         }
@@ -1992,9 +2413,20 @@ export function executeBacktestPipeline(
             testNetUsdt: 0,
             positive: false,
             noSelection: true,
+            ...(poolContributions ? { poolContributions } : {}),
           });
         } else {
-          // Run OOS test window using the SAME HMM config & chained capital!
+          // Run OOS test window EXCLUSIVELY on the evaluated asset using the SAME HMM config & chained capital!
+          const evalTestCtx = isPooled
+            ? buildStrategyContext(
+                wfBars,
+                config.strategy,
+                bestParams,
+                config.customStrategy,
+                baseTimeframe
+              )
+            : comboContexts[bestComboIdx];
+
           const wSim = simulateSingleRun({
             bars: wfBars,
             funding: sortedFunding,
@@ -2007,7 +2439,7 @@ export function executeBacktestPipeline(
             useHmmOverride: config.costs.useHmmFilter,
             hmmTimeline1h: wfHmm.timeline,
             idx1hAtBase: wfHmm.idxAtBase,
-            precomputedCtx: comboContexts[bestComboIdx],
+            precomputedCtx: evalTestCtx,
             evalStartTime: tStart,
             evalEndTime: tEnd,
             initialBalance: chainedBalance,
@@ -2073,6 +2505,7 @@ export function executeBacktestPipeline(
             testNetUsdt: netU,
             positive: expR > 0 && wSim.trades.length > 0,
             noSelection: false,
+            ...(poolContributions ? { poolContributions } : {}),
           });
         }
         winIdx++;
@@ -2104,31 +2537,44 @@ export function executeBacktestPipeline(
       let finalSelectedParams = { ...config.params };
 
       if (prior12mEnd - prior12mStart >= 120 * 86400) {
-        for (let cIdx = 0; cIdx < gridCombos.length; cIdx++) {
-          const combo = gridCombos[cIdx];
-          const pSim = simulateSingleRun({
-            bars: wfBars,
-            funding: sortedFunding,
-            baseTimeframe,
-            ctVal: dataset.spec.ctVal,
-            lotSize: dataset.spec.lotSize,
-            strategy: config.strategy,
-            params: combo,
-            config,
-            useHmmOverride: config.costs.useHmmFilter,
-            hmmTimeline1h: wfHmm.timeline,
-            idx1hAtBase: wfHmm.idxAtBase,
-            precomputedCtx: comboContexts[cIdx],
-            evalStartTime: prior12mStart,
-            evalEndTime: prior12mEnd,
-            sampleLabel: 'prueba',
-          });
-          if (pSim.trades.length >= 50) {
-            const exp = pSim.trades.reduce((s, t) => s + t.rMultiple, 0) / pSim.trades.length;
-            if (exp > finalBestExp) {
-              finalBestExp = exp;
-              finalBestComboIdx = cIdx;
-              finalSelectedParams = combo;
+        if (isPooled) {
+          const priorRes = runPooledSelectionOnWindow(
+            prior12mStart,
+            prior12mEnd,
+            'Selección previa prueba final 6m',
+            84
+          );
+          finalBestComboIdx = priorRes.bestComboIdx;
+          finalBestExp = priorRes.bestTrainExp;
+          finalSelectedParams = priorRes.bestParams;
+        } else {
+          for (let cIdx = 0; cIdx < gridCombos.length; cIdx++) {
+            const combo = gridCombos[cIdx];
+            const pSim = simulateSingleRun({
+              bars: wfBars,
+              funding: sortedFunding,
+              baseTimeframe,
+              ctVal: dataset.spec.ctVal,
+              lotSize: dataset.spec.lotSize,
+              strategy: config.strategy,
+              params: combo,
+              config,
+              useHmmOverride: config.costs.useHmmFilter,
+              hmmTimeline1h: wfHmm.timeline,
+              idx1hAtBase: wfHmm.idxAtBase,
+              precomputedCtx: comboContexts[cIdx],
+              evalStartTime: prior12mStart,
+              evalEndTime: prior12mEnd,
+              sampleLabel: 'prueba',
+              skipEquityCurve: true,
+            });
+            if (pSim.trades.length >= 50) {
+              const exp = pSim.trades.reduce((s, t) => s + t.rMultiple, 0) / pSim.trades.length;
+              if (exp > finalBestExp) {
+                finalBestExp = exp;
+                finalBestComboIdx = cIdx;
+                finalSelectedParams = combo;
+              }
             }
           }
         }
@@ -2191,6 +2637,9 @@ export function executeBacktestPipeline(
     finalBalance: chainedBalance,
   };
 
+  // Lazy cache for pooled mode so slippage scenarios reuse only actually selected contexts on evaluated asset
+  const pooledPlanCtxCache = isPooled ? new Map<string, PrecomputedStrategyContext>() : null;
+
   // Exact OOS slippage sensitivity over chained WF test windows
   const slippageScenarios: SlippageScenario[] = [1, 2, 5].map((bps) => {
     if (selectedWindowPlans.length === 0) {
@@ -2216,6 +2665,25 @@ export function executeBacktestPipeline(
     const scTrades: TradeRecord[] = [];
     for (const plan of selectedWindowPlans) {
       if (plan.noSelection || plan.comboIdx < 0) continue;
+      let planCtx: PrecomputedStrategyContext;
+      if (isPooled && pooledPlanCtxCache) {
+        const sig = getIndicatorContextSignature(config.strategy, config.customStrategy, plan.params);
+        const existingCtx = pooledPlanCtxCache.get(sig);
+        if (existingCtx) {
+          planCtx = existingCtx;
+        } else {
+          planCtx = buildStrategyContext(
+            wfBars,
+            config.strategy,
+            plan.params,
+            config.customStrategy,
+            baseTimeframe
+          );
+          pooledPlanCtxCache.set(sig, planCtx);
+        }
+      } else {
+        planCtx = comboContexts[plan.comboIdx];
+      }
       const wSc = simulateSingleRun({
         bars: wfBars,
         funding: sortedFunding,
@@ -2229,7 +2697,7 @@ export function executeBacktestPipeline(
         useHmmOverride: config.costs.useHmmFilter,
         hmmTimeline1h: wfHmm.timeline,
         idx1hAtBase: wfHmm.idxAtBase,
-        precomputedCtx: comboContexts[plan.comboIdx],
+        precomputedCtx: planCtx,
         evalStartTime: plan.tStart,
         evalEndTime: plan.tEnd,
         initialBalance: b,
@@ -2454,6 +2922,17 @@ export function executeBacktestPipeline(
     verdictReason = `El periodo fuera de muestra incluye ${estimatedFundingInOos} registros de funding estimado: veredicto máximo permitido «Insuficiente».`;
   }
 
+  const runDataHash = isPooled
+    ? sha256HexSync(
+        JSON.stringify({
+          primary: dataset.quality.sha256,
+          supports: validatedSupports
+            .map((s) => ({ id: s.dataset.id, sha256: s.dataset.quality.sha256 }))
+            .sort((a, b) => a.id.localeCompare(b.id)),
+        })
+      )
+    : dataset.quality.sha256;
+
   return {
     id: `run_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     attemptNumber,
@@ -2461,7 +2940,7 @@ export function executeBacktestPipeline(
     engineVersion: CURRENT_ENGINE_VERSION,
     dataSource: dataset.quality.source,
     config,
-    dataHash: dataset.quality.sha256,
+    dataHash: runDataHash,
     verdict,
     verdictReason,
     criteria,
@@ -2483,6 +2962,17 @@ export function executeBacktestPipeline(
     estimatedFundingInOos,
     windowShiftWarning,
     finalTestContaminated,
+    selectionMode: isPooled ? 'pooled' : 'single',
+    ...(isPooled
+      ? {
+          supportAssets: validatedSupports.map((s) => ({
+            datasetId: s.dataset.id,
+            market: s.dataset.market,
+            sha256: s.dataset.quality.sha256,
+            timeframe: s.dataset.timeframe,
+          })),
+        }
+      : {}),
     durationMs: Math.round(performance.now() - t0),
   };
 }

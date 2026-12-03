@@ -113,6 +113,7 @@ export function NewBacktestView({
   const [endDate, setEndDate] = useState<string>('2026-11-26');
   const [runMode, setRunMode] = useState<'simple' | 'walk_forward'>('walk_forward');
   const [seed, setSeed] = useState<number>(42);
+  const [supportDatasetIds, setSupportDatasetIds] = useState<string[]>([]);
 
   // Holdout contamination check across ALL versions for the same (strategy, market, overlapping final 6m tail)
   const finalHoldoutContaminatedPreview = useMemo(() => {
@@ -201,12 +202,167 @@ export function NewBacktestView({
     return auditFundingCoverage(sliced, sortedFunding, startTs, endTs);
   }, [selectedDataset, startDate, endDate]);
 
+  const supportCandidates = useMemo(() => {
+    if (!selectedDataset) return [];
+    const startTs = Math.floor(new Date(`${startDate}T00:00:00Z`).getTime() / 1000);
+    const endTs = Math.floor(new Date(`${endDate}T23:59:59Z`).getTime() / 1000);
+    const evalOrigin = selectedDataset.quality?.source;
+    const evalTsConv = selectedDataset.quality?.timestampConvention ?? 'close_v2';
+
+    return datasets
+      .filter((d) => d.id !== selectedDataset.id)
+      .map((d) => {
+        const rangeLabel = `${new Date(d.startTime * 1000).toISOString().slice(0, 10)} → ${new Date(d.endTime * 1000).toISOString().slice(0, 10)}`;
+        const isSynthetic = isSyntheticOrContaminatedDataset(d);
+        let ineligibleReason: string | undefined;
+        let fundingStatusLabel = 'Funding real completo';
+
+        if (isSynthetic) {
+          ineligibleReason = 'Sintético o contaminado';
+          fundingStatusLabel = 'Sintético';
+        } else if (d.timeframe !== selectedDataset.timeframe) {
+          ineligibleReason = `Distinto timeframe (${d.timeframe} ≠ ${selectedDataset.timeframe})`;
+        } else if (d.quality?.source !== evalOrigin) {
+          ineligibleReason = `Origen distinto (${d.quality?.source ?? 'desconocido'})`;
+        } else if (
+          isLegacyOpenTimestampImport(d) ||
+          (d.quality?.timestampConvention ?? null) !== evalTsConv
+        ) {
+          ineligibleReason = 'Marcas de tiempo heredadas sin hora de cierre UTC';
+        } else if ((d.quality?.incoherentBars ?? 0) > 0) {
+          ineligibleReason = `${d.quality.incoherentBars} velas incoherentes`;
+        } else if (d.candles.length < 2) {
+          ineligibleReason = 'Sin velas cerradas suficientes';
+        } else if (d.quality?.fundingBlocked) {
+          ineligibleReason = d.quality.blockReason || 'Funding incompleto o bloqueado';
+          fundingStatusLabel = 'Funding bloqueado';
+        } else {
+          const sortedF = [...d.funding].sort((a, b) => a.time - b.time);
+          let hasBarsInPeriod = false;
+          for (let i = 0; i < d.candles.length; i++) {
+            const t = d.candles[i].time;
+            if (t >= startTs && t <= endTs) {
+              hasBarsInPeriod = true;
+              break;
+            }
+          }
+          const periodBars = hasBarsInPeriod
+            ? d.candles.filter((c) => c.time >= startTs && c.time <= endTs)
+            : d.candles;
+          const fAudit =
+            periodBars.length >= 2
+              ? auditFundingCoverage(periodBars, sortedF)
+              : {
+                  fundingPointsInPeriod: 0,
+                  estimatedFundingPoints: 0,
+                  missingFundingIntervals: 0,
+                  fundingBlocked: true,
+                  blockReason: 'Sin velas suficientes en el rango para auditar funding.',
+                };
+          if (fAudit.fundingBlocked) {
+            ineligibleReason = fAudit.blockReason || 'Funding incompleto (nunca se degrada a estimado)';
+            fundingStatusLabel = 'Funding bloqueado';
+          } else if ((d.quality?.estimatedFundingPoints ?? 0) > 0 || fAudit.estimatedFundingPoints > 0) {
+            const est = Math.max(d.quality?.estimatedFundingPoints ?? 0, fAudit.estimatedFundingPoints);
+            fundingStatusLabel = `Funding con ${est} estimados`;
+          }
+        }
+
+        return {
+          dataset: d,
+          eligible: !ineligibleReason,
+          ineligibleReason,
+          fundingStatusLabel,
+          rangeLabel,
+        };
+      });
+  }, [datasets, selectedDataset, startDate, endDate]);
+
+  const validSupportIdSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const c of supportCandidates) {
+      if (c.eligible) s.add(c.dataset.id);
+    }
+    return s;
+  }, [supportCandidates]);
+
+  useEffect(() => {
+    setSupportDatasetIds((prev) => {
+      const next = prev.filter((id) => validSupportIdSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [validSupportIdSet]);
+
+  const activeSupportIds = useMemo(
+    () => (runMode === 'walk_forward' ? supportDatasetIds.filter((id) => validSupportIdSet.has(id)) : []),
+    [runMode, supportDatasetIds, validSupportIdSet]
+  );
+
+  const toggleSupportAsset = (id: string) => {
+    if (!validSupportIdSet.has(id)) return;
+    setSupportDatasetIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const estimatedRuntime = useMemo(() => {
+    if (!selectedDataset) return null;
+    const startTs = Math.floor(new Date(`${startDate}T00:00:00Z`).getTime() / 1000);
+    const endTs = Math.floor(new Date(`${endDate}T23:59:59Z`).getTime() / 1000);
+    let evalBarsCount = 0;
+    for (let i = 0; i < selectedDataset.candles.length; i++) {
+      const t = selectedDataset.candles[i].time;
+      if (t >= startTs && t <= endTs) evalBarsCount++;
+    }
+    if (evalBarsCount < 2) evalBarsCount = selectedDataset.candles.length;
+
+    const supportBarsSum = activeSupportIds.reduce((acc, id) => {
+      const sup = datasets.find((d) => d.id === id);
+      if (!sup) return acc;
+      let cnt = 0;
+      for (let i = 0; i < sup.candles.length; i++) {
+        const t = sup.candles[i].time;
+        if (t >= startTs && t <= endTs) cnt++;
+      }
+      return acc + (cnt >= 2 ? cnt : sup.candles.length);
+    }, 0);
+
+    const tfScale =
+      selectedDataset.timeframe === '1m'
+        ? 1.4
+        : selectedDataset.timeframe === '15m'
+          ? 1.0
+          : selectedDataset.timeframe === '1h'
+            ? 0.9
+            : 0.6;
+    const eval175Ratio = evalBarsCount / 175200;
+    const sup175Ratio = supportBarsSum / 175200;
+    let estSec = 1.5;
+    if (runMode === 'simple') {
+      estSec = (useHmmFilter ? 24 * eval175Ratio : 1.5 * eval175Ratio) * tfScale;
+    } else {
+      const hmmEvalSec = useHmmFilter ? 34 * eval175Ratio : 0;
+      const hmmSupSec = useHmmFilter ? 14 * sup175Ratio : 0;
+      const wfGridSec = (6 * eval175Ratio + 3.5 * sup175Ratio) * tfScale;
+      estSec = hmmEvalSec + hmmSupSec + wfGridSec;
+    }
+    const lowSec = Math.max(2, Math.round(estSec * 0.75));
+    const highSec = Math.max(lowSec + 2, Math.round(estSec * 1.35));
+    const fmt = (sec: number) =>
+      sec >= 60 ? `${(sec / 60).toFixed(1)} min` : `${sec} s`;
+    return {
+      evalBarsCount,
+      totalAssets: 1 + activeSupportIds.length,
+      label: `${fmt(lowSec)} – ${fmt(highSec)}`,
+      isHeavy: highSec >= 45,
+    };
+  }, [selectedDataset, datasets, activeSupportIds, startDate, endDate, runMode, useHmmFilter]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDataset || isSelectedSynthetic || !tfCompat.ok || periodFundingAudit.fundingBlocked) return;
     onStartBacktest({
       datasetId: selectedDataset.id,
       market: selectedDataset.market,
+      supportDatasetIds: activeSupportIds.length > 0 ? activeSupportIds : undefined,
       strategy,
       strategyVersion: strategyVersion.trim() || 'v1',
       customStrategy: selectedCustomStrategy,
@@ -356,6 +512,26 @@ export function NewBacktestView({
           <span>
             Atención: el periodo seleccionado incluye {periodFundingAudit.estimatedFundingPoints.toLocaleString('es-ES')} registros de funding estimados al 0,01% (veredicto máximo permitido: «Insuficiente» si afectan al tramo fuera de muestra).
           </span>
+        </div>
+      )}
+
+      {estimatedRuntime && !isRunning && !isSelectedSynthetic && tfCompat.ok && !periodFundingAudit.fundingBlocked && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-300">
+          <span>
+            Tiempo estimado en Web Worker ({estimatedRuntime.totalAssets}{' '}
+            {estimatedRuntime.totalAssets === 1 ? 'activo' : 'activos'} ·{' '}
+            {useHmmFilter ? 'con filtro HMM causal' : 'sin filtro HMM'}):{' '}
+            <strong className="font-mono text-slate-900 dark:text-slate-100">
+              ~{estimatedRuntime.label}
+            </strong>
+            . La interfaz seguirá operativa durante la ejecución.
+          </span>
+          {activeSupportIds.length > 0 && (
+            <span className="font-mono text-[11px] text-teal-800 dark:text-teal-300">
+              Selección conjunta ({1 + activeSupportIds.length} activos) · Veredicto exclusivo de{' '}
+              {selectedDataset?.market}
+            </span>
+          )}
         </div>
       )}
 
@@ -516,6 +692,83 @@ export function NewBacktestView({
                     ))
                   )}
                 </select>
+              </div>
+
+              <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                    Activos de apoyo (opcional)
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {activeSupportIds.length > 0
+                      ? `${activeSupportIds.length} seleccionado(s) + ${selectedDataset?.market ?? 'evaluado'}`
+                      : 'Solo activo evaluado'}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  En Walk-Forward, las operaciones de entrenamiento se agrupan entre el activo evaluado y los activos de apoyo para elegir parámetros (mín. 50 ops conjuntas). El veredicto, OOS y prueba final siguen siendo exclusivos de{' '}
+                  <strong>{selectedDataset?.market ?? 'este activo'}</strong>.
+                </p>
+
+                {runMode !== 'walk_forward' ? (
+                  <p className="mt-2 rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                    Disponible solo en protocolo Walk-Forward (12m/3m). En ejecución directa no hay selección de ventanas.
+                  </p>
+                ) : supportCandidates.length === 0 ? (
+                  <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    No hay otros conjuntos históricos cargados. Descarga otros pares compatibles en Datos (mismo timeframe y origen).
+                  </p>
+                ) : (
+                  <div className="mt-2.5 max-h-52 space-y-1.5 overflow-y-auto pr-1">
+                    {supportCandidates.map(({ dataset: cand, eligible, ineligibleReason, fundingStatusLabel, rangeLabel }) => {
+                      const checked = supportDatasetIds.includes(cand.id) && eligible;
+                      return (
+                        <label
+                          key={cand.id}
+                          className={`flex items-start gap-2.5 rounded-md border px-2.5 py-2 text-xs transition ${
+                            !eligible
+                              ? 'cursor-not-allowed border-slate-200/70 bg-slate-100/70 opacity-65 dark:border-slate-800/70 dark:bg-slate-900/40'
+                              : checked
+                                ? 'cursor-pointer border-teal-600 bg-teal-50/70 dark:border-teal-600 dark:bg-teal-950/30'
+                                : 'cursor-pointer border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={!eligible}
+                            checked={checked}
+                            onChange={() => toggleSupportAsset(cand.id)}
+                            className="mt-0.5 rounded border-slate-300 accent-teal-700 disabled:cursor-not-allowed"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                                {cand.market}
+                                <span className="ml-1.5 font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                                  ({cand.timeframe} · {cand.candles.length.toLocaleString('es-ES')} velas)
+                                </span>
+                              </span>
+                              <span
+                                className={`font-mono text-[10px] ${
+                                  eligible
+                                    ? 'text-teal-700 dark:text-teal-300'
+                                    : 'text-red-700 dark:text-red-400'
+                                }`}
+                              >
+                                {eligible ? fundingStatusLabel : ineligibleReason}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-3 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                              <span>{rangeLabel}</span>
+                              {cand.label !== cand.market && <span>{cand.label}</span>}
+                              {eligible && <span>{cand.quality?.source}</span>}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div>

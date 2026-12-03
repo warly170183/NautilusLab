@@ -351,6 +351,8 @@ export function buildTitanBacktestPayload(
       stabilityRatio !== undefined ? Number(stabilityRatio.toFixed(3)) : undefined,
     criteriaPassedCount: passedCount,
     equitySummary: downsampleEquity(run.equityCurve, 40),
+    selectionMode: run.selectionMode ?? ((run.supportAssets?.length ?? 0) > 0 ? 'pooled' : 'single'),
+    ...(run.supportAssets && run.supportAssets.length > 0 ? { supportAssets: run.supportAssets } : {}),
     dataHash: run.dataHash,
     dataSource: resolvedSource,
     engineVersion: run.engineVersion ?? CURRENT_ENGINE_VERSION,
